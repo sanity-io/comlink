@@ -83,6 +83,12 @@ export type NodeActor<TSends extends Message, TReceives extends Message> = Actor
   NodeActorLogic<TSends, TReceives>
 >
 
+interface NodeRequestOptions {
+  responseTimeout?: number
+  signal?: AbortSignal
+  suppressWarnings?: boolean
+}
+
 /**
  * @public
  */
@@ -92,7 +98,7 @@ export type Node<TSends extends Message, TReceives extends Message> = {
     ...params:
       | (TMessage['data'] extends undefined ? [TType] : never)
       | [TType, TMessage['data']]
-      | [TType, TMessage['data'], {signal?: AbortSignal; suppressWarnings?: boolean}]
+      | [TType, TMessage['data'], NodeRequestOptions]
   ) => TSends extends TMessage
     ? TSends['type'] extends TType
       ? Promise<TSends['response']>
@@ -112,12 +118,6 @@ export type Node<TSends extends Message, TReceives extends Message> = {
   ) => void
   start: () => () => void
   stop: () => void
-}
-
-interface NodeRequestOptions {
-  responseTimeout?: number
-  signal?: AbortSignal
-  suppressWarnings?: boolean
 }
 
 /**
@@ -930,11 +930,7 @@ export const createNode = <TSends extends Message, TReceives extends Message>(
   const fetch = <TType extends TSends['type'], TMessage extends Extract<TSends, {type: TType}>>(
     type: TType,
     data?: TMessage['data'],
-    options?: {
-      responseTimeout?: number
-      signal?: AbortSignal
-      suppressWarnings?: boolean
-    },
+    options?: NodeRequestOptions,
   ) => {
     const {responseTimeout = FETCH_TIMEOUT_DEFAULT, signal, suppressWarnings} = options || {}
 

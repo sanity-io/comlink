@@ -113,3 +113,21 @@ test('settles a fetch when the response to it carries no data', async () => {
 
   expect(outcomes).toEqual(['fetch: resolved undefined'])
 })
+
+test('stops waiting for a response after the timeout passed to fetch', async () => {
+  const {world, frameRealm, node} = setup(() => new Promise(() => {}))
+  const outcomes: string[] = []
+  await world.advance(1_000)
+
+  world.exec(frameRealm, () => {
+    track(
+      outcomes,
+      'fetch',
+      node().fetch('fetch', {n: 0}, {responseTimeout: 50, suppressWarnings: true}),
+    )
+  })
+  await world.advance(40)
+  expect(outcomes).toEqual([])
+  await world.advance(20)
+  expect(outcomes).toEqual(['fetch: rejected No response received'])
+})
