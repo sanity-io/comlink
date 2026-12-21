@@ -125,6 +125,8 @@ export const drain = <T>(
   drained: outbox.entries.map((entry) => ({...entry, transmitted: entry.seq < outbox.sent})),
 })
 
+const MAX_REMEMBERED_PEERS = 64
+
 /**
  * Prepares an inbox for a session with `peer`, which will start sending
  * messages from sequence number `start`. Receive state is kept when the peer
@@ -134,6 +136,39 @@ export const drain = <T>(
  */
 export const resetInbox = <T>(inbox: Inbox<T>, peer: string, start: number): Inbox<T> =>
   inbox.peer === peer ? inbox : {peer, next: start, pending: []}
+
+/**
+ * Switches an inbox to `peer` while remembering the previous peer's progress,
+ * so a stale handshake from a replaced peer cannot reset an active peer's
+ * sequence position and cause already-delivered messages to be delivered again.
+ */
+export const switchInboxPeer = <T>(
+  inbox: Inbox<T>,
+  history: Map<string, number>,
+  peer: string,
+  start: number,
+  maxRemembered = MAX_REMEMBERED_PEERS,
+): {inbox: Inbox<T>; history: Map<string, number>} => {
+  if (inbox.peer === peer) {
+    return {inbox, history}
+  }
+  const nextHistory = new Map(history)
+  if (inbox.peer !== undefined) {
+    nextHistory.delete(inbox.peer)
+    nextHistory.set(inbox.peer, inbox.next)
+    if (nextHistory.size > maxRemembered) {
+      const oldest = nextHistory.keys().next().value
+      if (oldest !== undefined) {
+        nextHistory.delete(oldest)
+      }
+    }
+  }
+  const remembered = nextHistory.get(peer) ?? 0
+  return {
+    inbox: resetInbox(inbox, peer, Math.max(start, remembered)),
+    history: nextHistory,
+  }
+}
 
 /**
  * Accepts a sequenced message and returns the messages that can now be

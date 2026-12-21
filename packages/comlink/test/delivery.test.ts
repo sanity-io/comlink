@@ -11,6 +11,7 @@ import {
   inFlight,
   receive,
   resetInbox,
+  switchInboxPeer,
   transmit,
   unacknowledged,
   withdraw,
@@ -201,6 +202,30 @@ describe('delivery', () => {
     const fresh = resetInbox(inbox, 'peer-b', 0)
     expect(fresh).toEqual({peer: 'peer-b', next: 0, pending: []})
     expect(receive(fresh, 0, 'b0').delivered).toEqual(['b0'])
+  })
+
+  test('preserves a previous peer watermark across transient switches and bounds history', () => {
+    let inbox = createInbox<string>()
+    let history = new Map<string, number>()
+
+    ;({inbox, history} = switchInboxPeer(inbox, history, 'peer-a', 0, 2))
+    inbox = receive(inbox, 0, 'a0').inbox
+    inbox = receive(inbox, 1, 'a1').inbox
+
+    // Switching to another peer and back does not reset peer-a's delivered watermark
+    ;({inbox, history} = switchInboxPeer(inbox, history, 'peer-b', 0, 2))
+    expect(inbox).toEqual({peer: 'peer-b', next: 0, pending: []})
+
+    ;({inbox, history} = switchInboxPeer(inbox, history, 'peer-a', 0, 2))
+    expect(inbox).toEqual({peer: 'peer-a', next: 2, pending: []})
+    expect(receive(inbox, 0, 'a0').delivered).toEqual([])
+    expect(receive(inbox, 1, 'a1').delivered).toEqual([])
+    expect(receive(inbox, 2, 'a2').delivered).toEqual(['a2'])
+
+    // History stays bounded to maxRemembered peers
+    ;({inbox, history} = switchInboxPeer(inbox, history, 'peer-c', 0, 2))
+    ;({inbox, history} = switchInboxPeer(inbox, history, 'peer-d', 0, 2))
+    expect(history.size).toBe(2)
   })
 
   test('backs off exponentially up to a maximum', () => {

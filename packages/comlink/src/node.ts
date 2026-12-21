@@ -9,7 +9,6 @@ import {
   not,
   raise,
   setup,
-  stopChild,
   type ActorRefFrom,
 } from 'xstate'
 
@@ -35,7 +34,7 @@ import {
   drain,
   inFlight,
   receive,
-  resetInbox,
+  switchInboxPeer,
   transmit,
   unacknowledged,
   withdraw,
@@ -207,6 +206,7 @@ export const createNodeMachine = <
           message: MessageEvent<ProtocolMessage<TReceives>>
         }>
         inbox: Inbox<ProtocolMessage<TReceives>>
+        inboxHistory: Map<string, number>
         instanceId: string
         name: string
         outbox: Outbox<NodeOutgoingMessage<TSends>>
@@ -365,9 +365,16 @@ export const createNodeMachine = <
         if (!protocol || typeof seq !== 'number') {
           return {protocol: undefined}
         }
+        const {inbox, history} = switchInboxPeer(
+          context.inbox,
+          context.inboxHistory,
+          channelId,
+          seq,
+        )
         return {
           protocol: Math.min(protocol, DELIVERY_PROTOCOL_VERSION),
-          inbox: resetInbox(context.inbox, channelId, seq),
+          inbox,
+          inboxHistory: history,
         }
       }),
       'receive message': enqueueActions(({context, enqueue: enqueueAction, event}) => {
@@ -487,7 +494,7 @@ export const createNodeMachine = <
       }),
       'remove request': enqueueActions(({context, enqueue, event}) => {
         assertEvent(event, ['request.success', 'request.failed', 'request.aborted'])
-        stopChild(event.requestId)
+        enqueue.stopChild(event.requestId)
         enqueue.assign({requests: context.requests.filter(({id}) => id !== event.requestId)})
       }),
       'reset attempts': assign({attempts: 0}),
@@ -559,6 +566,7 @@ export const createNodeMachine = <
       domain: input.domain ?? DOMAIN,
       handshakeBuffer: [],
       inbox: createInbox(),
+      inboxHistory: new Map(),
       instanceId: `node-${uuid()}`,
       name: input.name,
       outbox: createOutbox(),
