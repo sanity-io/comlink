@@ -3,7 +3,7 @@ import {afterAll, beforeAll, describe, expect, test, vi} from 'vitest'
 
 import {browserNetwork, scenarioArbitrary} from './arbitraries'
 import {connectionForgeries, nodeForgeries} from './forgeries'
-import {current, previous} from './implementations'
+import {converting, current, inTurn, outdated, previous} from './implementations'
 import {runScenario, type Implementation, type Scenario, type ViolationKind} from './sim/scenario'
 
 /**
@@ -108,16 +108,37 @@ describe('reliable delivery', () => {
     TIMEOUT,
   )
 
-  test.each([
-    ['a controller', current, previous],
-    ['a node', previous, current],
+  // Neither release retains what it sends, so what iframes miss as they
+  // reload is lost, as it was before reliable delivery
+  test.each<[string, Implementation, Implementation[]]>([
+    ['nodes that predate it', current, [previous]],
+    ['a controller that predates it', previous, [current]],
+    ['nodes that speak a version of it that is no longer spoken', current, [outdated]],
+    ['a controller that speaks a version of it that is no longer spoken', outdated, [current]],
+    ['nodes of every release that share a name', current, [outdated, current, previous]],
+    [
+      'nodes that share a name, whose channel ids are erased',
+      converting.current,
+      [converting.current, converting.outdated],
+    ],
+    [
+      'a controller whose channel ids are erased',
+      converting.outdated,
+      [converting.current, converting.current],
+    ],
   ])(
-    'interoperates with %s of the previous release',
-    async (_, controller, node) => {
+    'does without it for %s',
+    async (_, controller, nodes) => {
       await fc.assert(
         fc.asyncProperty(
-          scenarioArbitrary({network: browserNetwork, reloads: false, outages: false}),
-          satisfiesInvariants(controller, node),
+          scenarioArbitrary({
+            network: browserNetwork,
+            reloads: false,
+            outages: false,
+            replicas: 3,
+          }),
+          // Which node an implementation creates must not depend on earlier scenarios
+          (scenario) => satisfiesInvariants(controller, inTurn(nodes))(scenario),
         ),
         {numRuns: Math.ceil(RUNS / 2), seed: SEED},
       )

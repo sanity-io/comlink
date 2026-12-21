@@ -21,3 +21,14 @@ export const converting = {
   current: withReleasedConversions(current),
   outdated: withReleasedConversions(outdated),
 }
+
+/**
+ * Nodes that each of the `implementations` creates in turn, which share a name
+ * in the scenarios that have a frame connect several
+ */
+export const inTurn = (implementations: Implementation[]): Implementation => {
+  let created = 0
+  const createNode: Implementation['createNode'] = (input, machine) =>
+    implementations[created++ % implementations.length]!.createNode(input, machine)
+  return {createController: implementations[0]!.createController, createNode}
+}
