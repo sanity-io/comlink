@@ -38,6 +38,7 @@ import {
   inFlight,
   readSession,
   receive,
+  resetInbox,
   switchInboxPeer,
   transmit,
   unacknowledged,
@@ -281,6 +282,15 @@ export const createConnectionMachine = <
           session.start,
         )
         return {protocol: session.protocol, inbox, inboxHistory: history}
+      }),
+      // A repeated syn-ack may be the first to tell where the peer sends from
+      'catch up with peer': assign(({context, event}) => {
+        assertEvent(event, 'syn-ack.received')
+        const session = readSession(event.message.data, event.message.data.instanceId)
+        if (!context.protocol || !session?.reliable || session.peer !== context.inbox.peer) {
+          return {}
+        }
+        return {inbox: resetInbox(context.inbox, session.peer, session.start)}
       }),
       'receive message': enqueueActions(({context, enqueue: enqueueAction, event}) => {
         assertEvent(event, 'message.received')
@@ -649,7 +659,7 @@ export const createConnectionMachine = <
               target: '#handshaking',
             },
             {
-              actions: 'send handshake ack',
+              actions: ['catch up with peer', 'send handshake ack'],
             },
           ],
           'disconnect': {

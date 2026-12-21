@@ -9,6 +9,7 @@ import {
   createInbox,
   createOutbox,
   inFlight,
+  readSession,
   receive,
   resetInbox,
   switchInboxPeer,
@@ -226,6 +227,77 @@ describe('delivery', () => {
     ;({inbox, history} = switchInboxPeer(inbox, history, 'peer-c', 0, 2))
     ;({inbox, history} = switchInboxPeer(inbox, history, 'peer-d', 0, 2))
     expect(history.size).toBe(2)
+  })
+
+  test('skips messages that a previous instance of the receiver acknowledged', () => {
+    // An outdated handshake is the first to reach a new instance of the receiver
+    let inbox = resetInbox(createInbox<string>(), 'peer-a', 0)
+    inbox = receive(inbox, 4, 'a4').inbox
+    expect(inbox).toEqual({peer: 'peer-a', next: 0, pending: [{seq: 4, message: 'a4'}]})
+
+    // The peer then tells that it won't send the first three messages again
+    inbox = resetInbox(inbox, 'peer-a', 3)
+    expect(inbox).toEqual({peer: 'peer-a', next: 3, pending: []})
+    expect(receive(inbox, 3, 'a3').delivered).toEqual(['a3'])
+    expect(receive(receive(inbox, 3, 'a3').inbox, 4, 'a4').delivered).toEqual(['a4'])
+
+    let history = new Map<string, number>()
+    ;({inbox, history} = switchInboxPeer(createInbox<string>(), history, 'peer-a', 0))
+    ;({inbox, history} = switchInboxPeer(inbox, history, 'peer-a', 3))
+    expect(inbox).toEqual({peer: 'peer-a', next: 3, pending: []})
+  })
+
+  test('remembers the watermark of a peer that is switched to when history is full', () => {
+    let inbox = createInbox<string>()
+    let history = new Map<string, number>()
+
+    ;({inbox, history} = switchInboxPeer(inbox, history, 'peer-a', 0, 2))
+    inbox = receive(inbox, 0, 'a0').inbox
+    inbox = receive(inbox, 1, 'a1').inbox
+    ;({inbox, history} = switchInboxPeer(inbox, history, 'peer-b', 0, 2))
+    ;({inbox, history} = switchInboxPeer(inbox, history, 'peer-c', 0, 2))
+    expect([...history.keys()]).toEqual(['peer-a', 'peer-b'])
+
+    // Remembering peer-c must not evict peer-a, the oldest, while switching to it
+    ;({inbox, history} = switchInboxPeer(inbox, history, 'peer-a', 0, 2))
+    expect(inbox).toEqual({peer: 'peer-a', next: 2, pending: []})
+    expect([...history.keys()]).toEqual(['peer-b', 'peer-c'])
+  })
+
+  test('reads the session a handshake proposes', () => {
+    expect(readSession({}, 'peer-a')).toEqual({reliable: false})
+    expect(readSession({seq: 3}, undefined)).toEqual({reliable: false})
+    expect(readSession({protocol: 1, seq: 3}, 'peer-a')).toEqual({
+      reliable: true,
+      protocol: 1,
+      peer: 'peer-a',
+      start: 3,
+    })
+    // Later versions of the protocol are spoken to in this one
+    expect(readSession({protocol: 7, seq: 0}, 'peer-a')).toMatchObject({protocol: 1})
+
+    // Reliable delivery can't start from anything else, nor is it safe to go without
+    const invalid = [
+      null,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      -1,
+      0.5,
+      2 ** 53,
+      '1',
+      1n,
+      true,
+      {},
+    ]
+    for (const value of invalid) {
+      expect(readSession({protocol: value, seq: 0}, 'peer-a')).toBeUndefined()
+      expect(readSession({protocol: 1, seq: value}, 'peer-a')).toBeUndefined()
+    }
+    expect(readSession({protocol: 0, seq: 0}, 'peer-a')).toBeUndefined()
+    expect(readSession({protocol: 1}, 'peer-a')).toBeUndefined()
+    for (const peer of [undefined, null, '', 42, {}]) {
+      expect(readSession({protocol: 1, seq: 0}, peer)).toBeUndefined()
+    }
   })
 
   test('backs off exponentially up to a maximum', () => {

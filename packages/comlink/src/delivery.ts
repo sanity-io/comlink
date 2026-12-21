@@ -171,12 +171,15 @@ const MAX_REMEMBERED_PEERS = 64
 /**
  * Prepares an inbox for a session with `peer`, which will start sending
  * messages from sequence number `start`. Receive state is kept when the peer
- * instance is unchanged, so retransmitted messages are not delivered twice. A
- * peer only skips messages that were acknowledged, so its `start` never
- * exceeds what was already delivered.
+ * instance is unchanged, so retransmitted messages are not delivered twice.
+ *
+ * A peer only skips messages that were acknowledged. A `start` beyond what was
+ * delivered means a previous instance of the receiver acknowledged them, and
+ * that an outdated handshake was the first to reach this one. The peer won't
+ * send those messages again, and retransmits everything after them.
  */
 export const resetInbox = <T>(inbox: Inbox<T>, peer: string, start: number): Inbox<T> =>
-  inbox.peer === peer ? inbox : {peer, next: start, pending: []}
+  inbox.peer === peer && start <= inbox.next ? inbox : {peer, next: start, pending: []}
 
 /**
  * Switches an inbox to `peer` while remembering the previous peer's progress,
@@ -191,9 +194,12 @@ export const switchInboxPeer = <T>(
   maxRemembered = MAX_REMEMBERED_PEERS,
 ): {inbox: Inbox<T>; history: Map<string, number>} => {
   if (inbox.peer === peer) {
-    return {inbox, history}
+    return {inbox: resetInbox(inbox, peer, start), history}
   }
   const nextHistory = new Map(history)
+  // Read before making room for the previous peer, which may evict this one
+  const remembered = nextHistory.get(peer) ?? 0
+  nextHistory.delete(peer)
   if (inbox.peer !== undefined) {
     nextHistory.delete(inbox.peer)
     nextHistory.set(inbox.peer, inbox.next)
@@ -204,7 +210,6 @@ export const switchInboxPeer = <T>(
       }
     }
   }
-  const remembered = nextHistory.get(peer) ?? 0
   return {
     inbox: resetInbox(inbox, peer, Math.max(start, remembered)),
     history: nextHistory,
