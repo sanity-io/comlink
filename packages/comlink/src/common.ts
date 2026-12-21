@@ -75,6 +75,29 @@ export const messageEvents$ = defer(() =>
   fromEvent<MessageEvent<ProtocolMessage>>(window, 'message'),
 )
 
+type CompatMap = (event: MessageEvent<ProtocolMessage>) => MessageEvent<ProtocolMessage>
+
+// Every listener of a window receives the same message, so a map that converts
+// messages in place is applied to messages it already converted, and to those
+// of other channels. Released versions of `@sanity/presentation-comlink` erase
+// the channel id when that happens, which reliable delivery depends on.
+const keepChannelId =
+  (compatMap: CompatMap): CompatMap =>
+  (event) => {
+    const {data} = event
+    const channelId = data && typeof data === 'object' ? data.channelId : undefined
+    const mapped = compatMap(event)
+    if (
+      channelId !== undefined &&
+      mapped.data &&
+      typeof mapped.data === 'object' &&
+      mapped.data.channelId === undefined
+    ) {
+      mapped.data.channelId = channelId
+    }
+    return mapped
+  }
+
 /**
  * @public
  */
@@ -83,7 +106,7 @@ export const createListenLogic = (
 ) =>
   fromEventObservable(({input}: {input: ListenInput}) => {
     return messageEvents$.pipe(
-      compatMap ? map(compatMap) : pipe(),
+      compatMap ? map(keepChannelId(compatMap)) : pipe(),
       filter(listenFilter(input)),
       map(eventToMessage(input.responseType)),
       input.count
