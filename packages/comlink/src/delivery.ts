@@ -1,0 +1,178 @@
+import {DELIVERY_WINDOW, RETRANSMIT_TIMEOUT, RETRANSMIT_TIMEOUT_MAX} from './constants'
+
+/**
+ * A message paired with the sequence number it was assigned by its sender.
+ * @public
+ */
+export interface Sequenced<T> {
+  seq: number
+  message: T
+}
+
+/**
+ * Messages retained by a sender until the peer acknowledges them.
+ * @public
+ */
+export interface Outbox<T> {
+  /** Sequence number assigned to the next enqueued message */
+  next: number
+  /** Lowest sequence number that has never been transmitted */
+  sent: number
+  /** Unacknowledged messages, in sequence order */
+  entries: Sequenced<T>[]
+}
+
+/**
+ * Receive state for messages sequenced by a single peer instance.
+ * @public
+ */
+export interface Inbox<T> {
+  /** Identifies the peer instance the sequence numbers belong to */
+  peer: string | undefined
+  /** Next sequence number to deliver */
+  next: number
+  /** Messages received ahead of `next`, in sequence order */
+  pending: Sequenced<T>[]
+}
+
+export const createOutbox = <T>(): Outbox<T> => ({next: 0, sent: 0, entries: []})
+
+export const createInbox = <T>(): Inbox<T> => ({peer: undefined, next: 0, pending: []})
+
+/** Lowest unacknowledged sequence number, which is where a peer starts expecting messages */
+export const unacknowledged = <T>(outbox: Outbox<T>): number =>
+  outbox.entries[0]?.seq ?? outbox.next
+
+export const append = <T>(outbox: Outbox<T>, message: T): Outbox<T> => ({
+  ...outbox,
+  next: outbox.next + 1,
+  entries: [...outbox.entries, {seq: outbox.next, message}],
+})
+
+/** Messages that were transmitted but are not acknowledged yet */
+export const inFlight = <T>(outbox: Outbox<T>): Sequenced<T>[] =>
+  outbox.entries.filter(({seq}) => seq < outbox.sent)
+
+/**
+ * Takes the messages that have never been transmitted and fit in the window
+ * of unacknowledged messages, and marks them as transmitted.
+ */
+export const transmit = <T>(
+  outbox: Outbox<T>,
+  window = DELIVERY_WINDOW,
+): {outbox: Outbox<T>; transmitted: Sequenced<T>[]} => {
+  const limit = unacknowledged(outbox) + window
+  const transmitted = outbox.entries.filter(({seq}) => seq >= outbox.sent && seq < limit)
+  if (!transmitted.length) {
+    return {outbox, transmitted}
+  }
+  return {outbox: {...outbox, sent: transmitted[transmitted.length - 1]!.seq + 1}, transmitted}
+}
+
+/**
+ * Removes the first message matching `predicate` that was never transmitted.
+ * Later messages were never transmitted either, so they take over its
+ * sequence number to keep the sequence contiguous. Transmitted messages can't
+ * be withdrawn, since the peer may already have received them.
+ */
+export const withdraw = <T>(
+  outbox: Outbox<T>,
+  predicate: (message: T) => boolean,
+): {outbox: Outbox<T>; withdrawn: T | undefined} => {
+  const index = outbox.entries.findIndex(
+    ({seq, message}) => seq >= outbox.sent && predicate(message),
+  )
+  if (index === -1) {
+    return {outbox, withdrawn: undefined}
+  }
+  const entries = outbox.entries
+    .filter((_, position) => position !== index)
+    .map((entry, position) =>
+      position < index ? entry : {seq: entry.seq - 1, message: entry.message},
+    )
+  return {
+    outbox: {...outbox, next: outbox.next - 1, entries},
+    withdrawn: outbox.entries[index]!.message,
+  }
+}
+
+/**
+ * Applies a cumulative acknowledgement, which confirms every message with a
+ * lower sequence number. Acknowledgements for messages that were never
+ * transmitted are invalid and ignored.
+ */
+export const acknowledge = <T>(
+  outbox: Outbox<T>,
+  ack: number,
+): {outbox: Outbox<T>; progressed: boolean} => {
+  if (!Number.isSafeInteger(ack) || ack <= unacknowledged(outbox) || ack > outbox.sent) {
+    return {outbox, progressed: false}
+  }
+  return {
+    outbox: {...outbox, entries: outbox.entries.filter(({seq}) => seq >= ack)},
+    progressed: true,
+  }
+}
+
+/**
+ * Removes and returns every retained message, for delivery to a peer that
+ * doesn't acknowledge messages.
+ */
+export const drain = <T>(
+  outbox: Outbox<T>,
+): {outbox: Outbox<T>; drained: Array<Sequenced<T> & {transmitted: boolean}>} => ({
+  outbox: {...outbox, sent: outbox.next, entries: []},
+  drained: outbox.entries.map((entry) => ({...entry, transmitted: entry.seq < outbox.sent})),
+})
+
+/**
+ * Prepares an inbox for a session with `peer`, which will start sending
+ * messages from sequence number `start`. Receive state is kept when the peer
+ * instance is unchanged, so retransmitted messages are not delivered twice. A
+ * peer only skips messages that were acknowledged, so its `start` never
+ * exceeds what was already delivered.
+ */
+export const resetInbox = <T>(inbox: Inbox<T>, peer: string, start: number): Inbox<T> =>
+  inbox.peer === peer ? inbox : {peer, next: start, pending: []}
+
+/**
+ * Accepts a sequenced message and returns the messages that can now be
+ * delivered in order. Duplicates, and messages too far ahead to be buffered,
+ * are discarded; the sender retransmits until they are acknowledged.
+ */
+export const receive = <T>(
+  inbox: Inbox<T>,
+  seq: number,
+  message: T,
+  window = DELIVERY_WINDOW,
+): {inbox: Inbox<T>; delivered: T[]} => {
+  if (!Number.isSafeInteger(seq) || seq < inbox.next || seq >= inbox.next + window) {
+    return {inbox, delivered: []}
+  }
+  if (inbox.pending.some((entry) => entry.seq === seq)) {
+    return {inbox, delivered: []}
+  }
+  const index = inbox.pending.findIndex((entry) => entry.seq > seq)
+  const pending = [...inbox.pending]
+  pending.splice(index === -1 ? pending.length : index, 0, {seq, message})
+  return deliverPending({...inbox, pending})
+}
+
+const deliverPending = <T>(inbox: Inbox<T>): {inbox: Inbox<T>; delivered: T[]} => {
+  const delivered: T[] = []
+  let {next} = inbox
+  let index = 0
+  while (index < inbox.pending.length && inbox.pending[index]!.seq === next) {
+    delivered.push(inbox.pending[index]!.message)
+    next++
+    index++
+  }
+  if (!index) {
+    return {inbox, delivered}
+  }
+  return {inbox: {...inbox, next, pending: inbox.pending.slice(index)}, delivered}
+}
+
+/** Exponential backoff for retries, starting at {@link RETRANSMIT_TIMEOUT} */
+export const backoff = (attempt: number): number =>
+  Math.min(RETRANSMIT_TIMEOUT * 2 ** attempt, RETRANSMIT_TIMEOUT_MAX)

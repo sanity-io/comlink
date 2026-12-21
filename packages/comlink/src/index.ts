@@ -7,6 +7,7 @@ export {
   createConnectionMachine,
 } from './connection'
 export {createListenLogic} from './common'
+export type {Inbox, Outbox, Sequenced} from './delivery'
 export * from './constants'
 export {
   type ChannelInput,
@@ -21,11 +22,13 @@ export {
   type NodeActor,
   type NodeActorLogic,
   type NodeInput,
+  type NodeOutgoingMessage,
 } from './node'
 export {createRequestMachine, type RequestActorRef, type RequestMachineContext} from './request'
 export type {
   BufferAddedEmitEvent,
   BufferFlushedEmitEvent,
+  DeliveryMetadata,
   DisconnectMessage,
   HandshakeMessageType,
   HeartbeatEmitEvent,
@@ -37,6 +40,7 @@ export type {
   MessageData,
   MessageEmitEvent,
   MessageType,
+  OutgoingMessage,
   ProtocolMessage,
   RequestData,
   ResponseMessage,

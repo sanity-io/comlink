@@ -39,7 +39,8 @@
     "build": "pkg build --strict --check",
     "dev": "pkg watch --strict",
     "prepack": "turbo run build",
-    "test": "vitest --pass-with-no-tests --typecheck"
+    "test": "vitest --pass-with-no-tests --typecheck",
+    "type-check": "tsc --noEmit"
   },
   "dependencies": {
     "rxjs": "^7.8.2",
@@ -49,6 +50,8 @@
   "devDependencies": {
     "@sanity/pkg-utils": "catalog:",
     "@sanity/tsconfig": "catalog:",
+    "comlink-legacy": "npm:@sanity/comlink@4.0.2",
+    "fast-check": "^5.0.1",
     "typescript": "catalog:",
     "vitest": "^4.1.12"
   },
