@@ -49,6 +49,9 @@ export const listenFilter =
   (input: ListenInput) =>
   (event: MessageEvent<ProtocolMessage>): boolean => {
     const {data} = event
+    if (!data || typeof data !== 'object') {
+      return false
+    }
     return (
       (input.include.length ? input.include.includes(data.type) : true) &&
       (input.exclude.length ? !input.exclude.includes(data.type) : true) &&

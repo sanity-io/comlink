@@ -9,7 +9,6 @@ import {
   not,
   raise,
   setup,
-  stopChild,
   type ActorRefFrom,
   type EventObject,
 } from 'xstate'
@@ -38,7 +37,7 @@ import {
   drain,
   inFlight,
   receive,
-  resetInbox,
+  switchInboxPeer,
   transmit,
   unacknowledged,
   type Inbox,
@@ -159,6 +158,7 @@ export const createConnectionMachine = <
         heartbeat: boolean
         id: string
         inbox: Inbox<ProtocolMessage<TReceives>>
+        inboxHistory: Map<string, number>
         name: string
         outbox: Outbox<OutgoingMessage>
         /** Reliable delivery protocol version negotiated with the current peer */
@@ -273,9 +273,16 @@ export const createConnectionMachine = <
         if (!protocol || instanceId === undefined || typeof seq !== 'number') {
           return {protocol: undefined}
         }
+        const {inbox, history} = switchInboxPeer(
+          context.inbox,
+          context.inboxHistory,
+          instanceId,
+          seq,
+        )
         return {
           protocol: Math.min(protocol, DELIVERY_PROTOCOL_VERSION),
-          inbox: resetInbox(context.inbox, instanceId, seq),
+          inbox,
+          inboxHistory: history,
         }
       }),
       'receive message': enqueueActions(({context, enqueue: enqueueAction, event}) => {
@@ -359,7 +366,7 @@ export const createConnectionMachine = <
       }),
       'remove request': enqueueActions(({context, enqueue, event}) => {
         assertEvent(event, ['request.success', 'request.failed', 'request.aborted'])
-        stopChild(event.requestId)
+        enqueue.stopChild(event.requestId)
         enqueue.assign({requests: context.requests.filter(({id}) => id !== event.requestId)})
       }),
       'respond': raise(({event}) => {
@@ -449,6 +456,7 @@ export const createConnectionMachine = <
       domain: input.domain ?? DOMAIN,
       heartbeat: input.heartbeat ?? false,
       inbox: createInbox(),
+      inboxHistory: new Map(),
       name: input.name,
       outbox: createOutbox(),
       protocol: undefined,
@@ -542,13 +550,12 @@ export const createConnectionMachine = <
           },
           'message.received': {
             target: 'connected',
-            actions: 'establish session',
+            actions: ['establish session', 'send handshake ack'],
           },
           'disconnect': {
             target: 'disconnected',
           },
         },
-        exit: 'send handshake ack',
       },
       connected: {
         type: 'parallel',

@@ -78,7 +78,11 @@ interface DeliveryState {
 }
 
 interface InspectableActor {
-  getSnapshot: () => {status: string; context: DeliveryState}
+  getSnapshot: () => {
+    status: string
+    context: DeliveryState
+    children: Record<string, unknown>
+  }
 }
 
 const nodeName = (channel: number) => `node-${channel}`
@@ -329,22 +333,35 @@ export const runScenario = async (
     }
 
     if (inspect) {
-      const leftovers = (label: string, {outbox, inbox, handshakeBuffer = []}: DeliveryState) => {
+      const leftovers = (
+        label: string,
+        {
+          context: {outbox, inbox, handshakeBuffer = []},
+          children,
+        }: {
+          context: DeliveryState
+          children: Record<string, unknown>
+        },
+      ) => {
         if (outbox.entries.length || inbox.pending.length || handshakeBuffer.length) {
           violate(
             'diverged',
             `${label} retains ${outbox.entries.length} unacknowledged, ${inbox.pending.length} out of order and ${handshakeBuffer.length} handshake messages`,
           )
         }
+        const leakedRequests = Object.keys(children).filter((id) => id.startsWith('req-'))
+        if (leakedRequests.length) {
+          violate('leaked', `${label} retains ${leakedRequests.length} completed request actors`)
+        }
       }
       for (const incarnation of incarnations) {
         if (!incarnation.realm.dead) {
-          leftovers(incarnation.label, incarnation.node.actor.getSnapshot().context)
+          leftovers(incarnation.label, incarnation.node.actor.getSnapshot())
         }
       }
       for (const connection of connections) {
         const snapshot = connection.getSnapshot()
-        if (snapshot.status === 'active') leftovers('connection', snapshot.context)
+        if (snapshot.status === 'active') leftovers('connection', snapshot)
       }
     }
 
