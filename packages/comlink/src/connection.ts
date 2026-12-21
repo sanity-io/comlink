@@ -29,21 +29,20 @@ import {
   RETRANSMIT_ATTEMPTS,
 } from './constants'
 import {
-  acknowledge,
+  acknowledgeBy,
   append,
   backoff,
-  createInbox,
   createOutbox,
   drain,
   inFlight,
+  joinPeers,
   readSession,
   receive,
-  resetInbox,
-  switchInboxPeer,
+  retirePeers,
   transmit,
   unacknowledged,
-  type Inbox,
   type Outbox,
+  type Peer,
   type Sequenced,
 } from './delivery'
 import {createRequestMachine, type RequestActorRef} from './request'
@@ -159,11 +158,17 @@ export const createConnectionMachine = <
         domain: string
         heartbeat: boolean
         id: string
-        inbox: Inbox<ProtocolMessage<TReceives>>
+        /** Receive progress of the node instances that took part in earlier sessions */
         inboxHistory: Map<string, number>
         name: string
         outbox: Outbox<OutgoingMessage>
-        /** Reliable delivery protocol version negotiated with the current peer */
+        /**
+         * Node instances taking part in the session. Nodes that share a name
+         * in the target window all receive what is sent, and each sequences
+         * its own messages.
+         */
+        peers: Map<string, Peer<ProtocolMessage<TReceives>>>
+        /** Reliable delivery protocol version messages are sent with */
         protocol: number | undefined
         requests: Array<RequestActorRef<TSends>>
         retransmits: number
@@ -269,44 +274,71 @@ export const createConnectionMachine = <
         } satisfies BufferFlushedEmitEvent<TSendsWithoutResponse>)
         enqueueAction.assign({buffer: []})
       }),
+      // The first reply to a handshake decides how messages are sent
       'establish session': assign(({context, event}) => {
         assertEvent(event, 'message.received')
         const session = readSession(event.message.data, event.message.data.instanceId)
         if (!session?.reliable) {
           return {protocol: undefined}
         }
-        const {inbox, history} = switchInboxPeer(
-          context.inbox,
+        const {peers, history} = joinPeers(
+          context.peers,
           context.inboxHistory,
           session.peer,
           session.start,
+          unacknowledged(context.outbox),
         )
-        return {protocol: session.protocol, inbox, inboxHistory: history}
+        return {protocol: session.protocol, peers, inboxHistory: history}
       }),
-      // A repeated syn-ack may be the first to tell where the peer sends from
-      'catch up with peer': assign(({context, event}) => {
+      // Every node with the name connected to replies to a handshake, and a
+      // repeated reply may be the first to tell where a node sends from
+      'welcome peer': assign(({context, event}) => {
         assertEvent(event, 'syn-ack.received')
         const session = readSession(event.message.data, event.message.data.instanceId)
-        if (!context.protocol || !session?.reliable || session.peer !== context.inbox.peer) {
+        if (!session?.reliable) {
           return {}
         }
-        return {inbox: resetInbox(context.inbox, session.peer, session.start)}
+        const {peers, history} = joinPeers(
+          context.peers,
+          context.inboxHistory,
+          session.peer,
+          session.start,
+          unacknowledged(context.outbox),
+        )
+        return {peers, inboxHistory: history}
       }),
+      'retire peers': assign(({context}) => ({
+        inboxHistory: retirePeers(context.peers, context.inboxHistory),
+        peers: new Map(),
+      })),
       'receive message': enqueueActions(({context, enqueue: enqueueAction, event}) => {
         assertEvent(event, 'message.received')
         const message = event.message.data
-        const {inbox, delivered} = receive(context.inbox, message.seq!, message)
-        enqueueAction.assign({inbox})
+        const instanceId = message.instanceId!
+        const peer = context.peers.get(instanceId)!
+        const {inbox, delivered} = receive(peer.inbox, message.seq!, message)
+        enqueueAction.assign({peers: new Map(context.peers).set(instanceId, {...peer, inbox})})
         for (const deliveredMessage of delivered) {
           if (deliveredMessage.type !== MSG_RESPONSE) {
             enqueueAction.emit({type: 'message', message: deliveredMessage})
           }
         }
-        enqueueAction.raise({type: 'request', data: {type: MSG_ACK, ack: inbox.next}})
+        // Every node receives the acknowledgement, which is for this one only
+        enqueueAction.raise({
+          type: 'request',
+          data: {type: MSG_ACK, ack: inbox.next, instanceId},
+        })
       }),
       'process ack': enqueueActions(({context, enqueue: enqueueAction, event}) => {
         assertEvent(event, 'ack.received')
-        const {outbox, progressed} = acknowledge(context.outbox, event.message.data.ack!)
+        const {ack, instanceId} = event.message.data
+        const {outbox, peers, progressed} = acknowledgeBy(
+          context.outbox,
+          context.peers,
+          instanceId!,
+          ack!,
+        )
+        enqueueAction.assign({peers})
         if (!progressed) return
         const next = transmit(outbox)
         enqueueAction.assign({outbox: next.outbox, retransmits: 0})
@@ -331,6 +363,7 @@ export const createConnectionMachine = <
                 expectResponse: request.expectResponse,
                 from: context.name,
                 id: request.id,
+                instanceId: request.instanceId,
                 parentRef: self,
                 protocol: request.protocol,
                 responseTo: request.responseTo,
@@ -433,20 +466,17 @@ export const createConnectionMachine = <
         assertEvent(event, ['message.received', 'ack.received'])
         const {channelId, instanceId} = event.message.data
         return (
-          !!context.protocol &&
           channelId === context.channelId &&
-          instanceId !== undefined &&
-          instanceId === context.inbox.peer
+          typeof instanceId === 'string' &&
+          context.peers.has(instanceId)
         )
       },
-      'is from another peer instance': ({context, event}) => {
-        assertEvent(event, ['message.received', 'ack.received', 'syn-ack.received'])
+      // A node instance that has yet to reply to a handshake, which tells
+      // where it sends from
+      'is from unknown peer': ({context, event}) => {
+        assertEvent(event, ['message.received', 'ack.received'])
         const {channelId, instanceId} = event.message.data
-        return (
-          channelId === context.channelId &&
-          instanceId !== undefined &&
-          (!context.protocol || instanceId !== context.inbox.peer)
-        )
+        return channelId === context.channelId && instanceId !== undefined
       },
       'is sequenced': ({event}) => {
         assertEvent(event, 'message.received')
@@ -467,10 +497,10 @@ export const createConnectionMachine = <
       connectTo: input.connectTo,
       domain: input.domain ?? DOMAIN,
       heartbeat: input.heartbeat ?? false,
-      inbox: createInbox(),
       inboxHistory: new Map(),
       name: input.name,
       outbox: createOutbox(),
+      peers: new Map(),
       protocol: undefined,
       requests: [],
       retransmits: 0,
@@ -507,7 +537,7 @@ export const createConnectionMachine = <
       },
       handshaking: {
         id: 'handshaking',
-        entry: [{type: 'emit status', params: {status: 'handshaking'}}],
+        entry: ['retire peers', {type: 'emit status', params: {status: 'handshaking'}}],
         invoke: [
           {
             id: 'send syn',
@@ -630,7 +660,7 @@ export const createConnectionMachine = <
               actions: 'receive message',
             },
             {
-              guard: 'is from another peer instance',
+              guard: 'is from unknown peer',
               target: '#handshaking',
             },
           ],
@@ -640,7 +670,7 @@ export const createConnectionMachine = <
               actions: 'process ack',
             },
             {
-              guard: 'is from another peer instance',
+              guard: 'is from unknown peer',
               target: '#handshaking',
             },
           ],
@@ -649,19 +679,12 @@ export const createConnectionMachine = <
             guard: 'is announcement',
             target: '#handshaking',
           },
-          // A peer that missed the handshake ack repeats its syn-ack
-          'syn-ack.received': [
-            {
-              guard: not('is handshake'),
-            },
-            {
-              guard: 'is from another peer instance',
-              target: '#handshaking',
-            },
-            {
-              actions: ['catch up with peer', 'send handshake ack'],
-            },
-          ],
+          // Other nodes reply to the handshake too, and a node that missed the
+          // handshake ack repeats its syn-ack
+          'syn-ack.received': {
+            guard: 'is handshake',
+            actions: ['welcome peer', 'send handshake ack'],
+          },
           'disconnect': {
             target: 'disconnected',
           },

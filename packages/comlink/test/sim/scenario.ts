@@ -73,9 +73,11 @@ interface Incarnation {
   fetches: Array<'pending' | 'resolved' | 'rejected' | 'mismatched'>
 }
 
+// Nodes have a single inbox, connections have one for every node instance
 interface DeliveryState {
   outbox: Comlink.Outbox<unknown>
-  inbox: Comlink.Inbox<unknown>
+  inbox?: Comlink.Inbox<unknown>
+  peers?: Map<string, Comlink.Peer<unknown>>
   handshakeBuffer?: unknown[]
 }
 
@@ -338,17 +340,23 @@ export const runScenario = async (
       const leftovers = (
         label: string,
         {
-          context: {outbox, inbox, handshakeBuffer = []},
+          context: {outbox, inbox, peers = new Map(), handshakeBuffer = []},
           children,
         }: {
           context: DeliveryState
           children: Record<string, unknown>
         },
       ) => {
-        if (outbox.entries.length || inbox.pending.length || handshakeBuffer.length) {
+        const pending = [
+          ...(inbox ? [inbox] : []),
+          ...Array.from(peers.values(), (peer) => peer.inbox),
+        ]
+          .map((received) => received.pending.length)
+          .reduce((total, count) => total + count, 0)
+        if (outbox.entries.length || pending || handshakeBuffer.length) {
           violate(
             'diverged',
-            `${label} retains ${outbox.entries.length} unacknowledged, ${inbox.pending.length} out of order and ${handshakeBuffer.length} handshake messages`,
+            `${label} retains ${outbox.entries.length} unacknowledged, ${pending} out of order and ${handshakeBuffer.length} handshake messages`,
           )
         }
         // Requests still awaiting a response are in flight, only completed ones are leaked

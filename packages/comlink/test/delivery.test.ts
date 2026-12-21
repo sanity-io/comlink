@@ -4,20 +4,24 @@ import {describe, expect, test} from 'vitest'
 import {RETRANSMIT_TIMEOUT, RETRANSMIT_TIMEOUT_MAX} from '../src/constants'
 import {
   acknowledge,
+  acknowledgeBy,
   append,
   backoff,
   createInbox,
   createOutbox,
   inFlight,
+  joinPeers,
   readSession,
   receive,
   resetInbox,
+  retirePeers,
   switchInboxPeer,
   transmit,
   unacknowledged,
   withdraw,
   type Inbox,
   type Outbox,
+  type Peer,
   type Sequenced,
 } from '../src/delivery'
 
@@ -262,6 +266,151 @@ describe('delivery', () => {
     ;({inbox, history} = switchInboxPeer(inbox, history, 'peer-a', 0, 2))
     expect(inbox).toEqual({peer: 'peer-a', next: 2, pending: []})
     expect([...history.keys()]).toEqual(['peer-b', 'peer-c'])
+  })
+
+  test('retains messages until every peer of a session acknowledged them', () => {
+    let outbox: Outbox<string> = createOutbox()
+    for (const message of ['m0', 'm1', 'm2', 'm3']) outbox = append(outbox, message)
+    outbox = transmit(outbox, 3).outbox
+    let peers = new Map<string, Peer<string>>()
+    let history = new Map<string, number>()
+    ;({peers, history} = joinPeers(peers, history, 'node-a', 0, unacknowledged(outbox)))
+    ;({peers, history} = joinPeers(peers, history, 'node-b', 0, unacknowledged(outbox)))
+    const messages = () => outbox.entries.map(({message}) => message)
+    const acknowledgeAs = (peer: string, ack: number) => {
+      const result = acknowledgeBy(outbox, peers, peer, ack)
+      ;({outbox, peers} = result)
+      return result.progressed
+    }
+
+    expect(acknowledgeAs('node-a', 3)).toBe(false)
+    expect(messages()).toEqual(['m0', 'm1', 'm2', 'm3'])
+    expect(acknowledgeAs('node-b', 2)).toBe(true)
+    expect(messages()).toEqual(['m2', 'm3'])
+
+    // Stale, repeated and premature acknowledgements, and those of peers that take no part
+    for (const [peer, ack] of [
+      ['node-a', 2],
+      ['node-a', 3],
+      ['node-b', 2],
+      ['node-b', 4],
+      ['node-c', 3],
+    ] as const) {
+      expect(acknowledgeAs(peer, ack)).toBe(false)
+    }
+    for (const ack of [Number.NaN, Number.POSITIVE_INFINITY, -1, 2.5, '3', null, undefined]) {
+      expect(acknowledgeAs('node-b', ack as number)).toBe(false)
+    }
+    expect(messages()).toEqual(['m2', 'm3'])
+    expect(peers.get('node-b')!.acked).toBe(2)
+
+    // A peer that joins later has yet to acknowledge what is retained
+    ;({peers, history} = joinPeers(peers, history, 'node-c', 0, unacknowledged(outbox)))
+    expect(acknowledgeAs('node-b', 3)).toBe(false)
+    expect(messages()).toEqual(['m2', 'm3'])
+    expect(acknowledgeAs('node-c', 3)).toBe(true)
+    expect(messages()).toEqual(['m3'])
+  })
+
+  test('releases exactly the messages that every peer acknowledged', async () => {
+    await fc.assert(
+      fc.property(
+        fc.integer({min: 1, max: 4}),
+        fc.array(
+          fc.record({
+            post: fc.nat({max: 3}),
+            peer: fc.nat({max: 3}),
+            ack: fc.integer({min: -2, max: 40}),
+          }),
+          {maxLength: 60},
+        ),
+        (count, steps) => {
+          let outbox: Outbox<number> = createOutbox()
+          let peers = new Map<string, Peer<number>>()
+          let history = new Map<string, number>()
+          for (let index = 0; index < count; index++) {
+            ;({peers, history} = joinPeers(peers, history, `node-${index}`, 0, 0))
+          }
+          const acked = Array.from({length: count}, () => 0)
+          for (const {post, peer, ack} of steps) {
+            for (let index = 0; index < post; index++) outbox = append(outbox, outbox.next)
+            outbox = transmit(outbox, 8).outbox
+            const index = peer % count
+            if (ack > acked[index]! && ack <= outbox.sent) acked[index] = ack
+            ;({outbox, peers} = acknowledgeBy(outbox, peers, `node-${index}`, ack))
+            const lowest = Math.min(...acked)
+            expect(outbox.entries.map(({seq}) => seq)).toEqual(
+              Array.from({length: outbox.next - lowest}, (_, offset) => lowest + offset),
+            )
+            expect(outbox.sent - lowest).toBeLessThanOrEqual(8)
+          }
+        },
+      ),
+    )
+  })
+
+  test('remembers what the peers of a session delivered, for the sessions that follow', () => {
+    let peers = new Map<string, Peer<string>>()
+    let history = new Map<string, number>()
+    const deliver = (peer: string, seq: number) => {
+      const current = peers.get(peer)!
+      const {inbox, delivered} = receive(current.inbox, seq, `${peer}/${seq}`)
+      peers = new Map(peers).set(peer, {...current, inbox})
+      return delivered
+    }
+    ;({peers, history} = joinPeers(peers, history, 'node-a', 0, 0))
+    ;({peers, history} = joinPeers(peers, history, 'node-b', 4, 0))
+    expect(deliver('node-a', 0)).toEqual(['node-a/0'])
+    expect(deliver('node-a', 1)).toEqual(['node-a/1'])
+    expect(deliver('node-b', 4)).toEqual(['node-b/4'])
+
+    // A repeated handshake keeps what was delivered, and what is left to acknowledge
+    peers = new Map(peers).set('node-a', {...peers.get('node-a')!, acked: 3})
+    ;({peers, history} = joinPeers(peers, history, 'node-a', 0, 0))
+    expect(peers.get('node-a')).toEqual({
+      inbox: {peer: 'node-a', next: 2, pending: []},
+      acked: 3,
+    })
+    expect(deliver('node-a', 1)).toEqual([])
+
+    history = retirePeers(peers, history)
+    expect(history).toEqual(
+      new Map([
+        ['node-a', 2],
+        ['node-b', 5],
+      ]),
+    )
+    expect(retirePeers(new Map(), history)).toBe(history)
+
+    // The next session starts without peers, a node that takes part again
+    // retransmits what was not acknowledged
+    peers = new Map()
+    ;({peers, history} = joinPeers(peers, history, 'node-a', 0, 7))
+    expect(peers.get('node-a')).toEqual({
+      inbox: {peer: 'node-a', next: 2, pending: []},
+      acked: 7,
+    })
+    expect([...history.keys()]).toEqual(['node-b'])
+    expect(deliver('node-a', 1)).toEqual([])
+    expect(deliver('node-a', 2)).toEqual(['node-a/2'])
+
+    // Messages that a previous instance of the receiver acknowledged are skipped
+    ;({peers, history} = joinPeers(peers, history, 'node-b', 9, 7))
+    expect(peers.get('node-b')!.inbox).toEqual({peer: 'node-b', next: 9, pending: []})
+  })
+
+  test('bounds what is remembered of the peers of earlier sessions', () => {
+    let history = new Map<string, number>()
+    for (const name of ['node-a', 'node-b', 'node-c']) {
+      const {peers} = joinPeers(new Map<string, Peer<string>>(), history, name, 1, 0)
+      history = retirePeers(peers, history, 2)
+    }
+    expect([...history.keys()]).toEqual(['node-b', 'node-c'])
+
+    // Peers that are retired again are the last to be forgotten
+    const {peers} = joinPeers(new Map<string, Peer<string>>(), history, 'node-b', 1, 0)
+    history = retirePeers(peers, history, 2)
+    expect([...history.keys()]).toEqual(['node-c', 'node-b'])
   })
 
   test('reads the session a handshake proposes', () => {

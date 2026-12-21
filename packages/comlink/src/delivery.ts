@@ -41,6 +41,17 @@ export interface Inbox<T> {
 }
 
 /**
+ * Receive state and acknowledgements of one of the peers that receive what a
+ * sender transmits, such as nodes that share a name in the same window.
+ * @public
+ */
+export interface Peer<T> {
+  inbox: Inbox<T>
+  /** Cumulative acknowledgement of the sender's messages by this peer */
+  acked: number
+}
+
+/**
  * The session a handshake proposes. Peers that predate reliable delivery don't
  * advertise a protocol, and are sent messages without acknowledgements.
  */
@@ -201,19 +212,95 @@ export const switchInboxPeer = <T>(
   const remembered = nextHistory.get(peer) ?? 0
   nextHistory.delete(peer)
   if (inbox.peer !== undefined) {
-    nextHistory.delete(inbox.peer)
-    nextHistory.set(inbox.peer, inbox.next)
-    if (nextHistory.size > maxRemembered) {
-      const oldest = nextHistory.keys().next().value
-      if (oldest !== undefined) {
-        nextHistory.delete(oldest)
-      }
-    }
+    remember(nextHistory, inbox.peer, inbox.next, maxRemembered)
   }
   return {
     inbox: resetInbox(inbox, peer, Math.max(start, remembered)),
     history: nextHistory,
   }
+}
+
+const remember = (
+  history: Map<string, number>,
+  peer: string,
+  next: number,
+  maxRemembered: number,
+): void => {
+  history.delete(peer)
+  history.set(peer, next)
+  if (history.size > maxRemembered) {
+    const oldest = history.keys().next().value
+    if (oldest !== undefined) {
+      history.delete(oldest)
+    }
+  }
+}
+
+/**
+ * Adds `peer` to the peers of a session, or catches up with it when it takes
+ * part already. It will send messages from sequence number `start`, and has
+ * yet to acknowledge messages from `acked`. Progress remembered from an
+ * earlier session is kept, so its retransmissions are not delivered twice.
+ */
+export const joinPeers = <T>(
+  peers: Map<string, Peer<T>>,
+  history: Map<string, number>,
+  peer: string,
+  start: number,
+  acked: number,
+): {peers: Map<string, Peer<T>>; history: Map<string, number>} => {
+  const current = peers.get(peer)
+  const nextPeers = new Map(peers)
+  if (current) {
+    nextPeers.set(peer, {...current, inbox: resetInbox(current.inbox, peer, start)})
+    return {peers: nextPeers, history}
+  }
+  const nextHistory = new Map(history)
+  const remembered = nextHistory.get(peer) ?? 0
+  nextHistory.delete(peer)
+  nextPeers.set(peer, {
+    inbox: {peer, next: Math.max(start, remembered), pending: []},
+    acked,
+  })
+  return {peers: nextPeers, history: nextHistory}
+}
+
+/**
+ * Ends a session while remembering the progress of its peers, for the ones
+ * that take part in the next session.
+ */
+export const retirePeers = <T>(
+  peers: Map<string, Peer<T>>,
+  history: Map<string, number>,
+  maxRemembered = MAX_REMEMBERED_PEERS,
+): Map<string, number> => {
+  if (!peers.size) {
+    return history
+  }
+  const nextHistory = new Map(history)
+  for (const [peer, {inbox}] of peers) {
+    remember(nextHistory, peer, inbox.next, maxRemembered)
+  }
+  return nextHistory
+}
+
+/**
+ * Applies a cumulative acknowledgement by one of the peers of a session.
+ * Messages are retained until every peer acknowledged them.
+ */
+export const acknowledgeBy = <T, TReceived>(
+  outbox: Outbox<T>,
+  peers: Map<string, Peer<TReceived>>,
+  peer: string,
+  ack: number,
+): {outbox: Outbox<T>; peers: Map<string, Peer<TReceived>>; progressed: boolean} => {
+  const current = peers.get(peer)
+  if (!current || !Number.isSafeInteger(ack) || ack <= current.acked || ack > outbox.sent) {
+    return {outbox, peers, progressed: false}
+  }
+  const nextPeers = new Map(peers).set(peer, {...current, acked: ack})
+  const lowest = Math.min(...Array.from(nextPeers.values(), ({acked}) => acked))
+  return {...acknowledge(outbox, lowest), peers: nextPeers}
 }
 
 /**

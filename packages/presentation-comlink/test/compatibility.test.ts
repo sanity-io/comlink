@@ -161,4 +161,40 @@ describe('compatibility actors', () => {
     expect(channel.received).toEqual([0, 1, 2])
     expect(retained(node)).toBe(0)
   })
+
+  // Visual Editing and the loaders each connect a node named `loaders` in the same window
+  test('connect nodes that share a name', async () => {
+    const {world, top, frame} = setup()
+    const nodes = startNodes(world, frame, [
+      {name: 'visual-editing', connectTo: 'presentation', compatibility: true},
+      {name: 'loaders', connectTo: 'presentation', compatibility: true},
+      {name: 'loaders', connectTo: 'presentation', compatibility: true},
+    ])
+    const channels = startChannels(world, top, frame, [
+      {name: 'presentation', connectTo: 'visual-editing', compatibility: true},
+      {name: 'presentation', connectTo: 'loaders', compatibility: true},
+    ])
+    await world.advance(10_000)
+    // Handshakes, and heartbeats with their responses every other second
+    expect(world.stats.sent).toBeLessThan(100)
+
+    const [visualEditing, ...loaders] = nodes
+    world.exec(top.realm!, () => channels.forEach(({post}) => [0, 1, 2].forEach(post)))
+    world.exec(frame.realm!, () => {
+      ;[0, 1].forEach(visualEditing!.post)
+      ;[10, 11].forEach(loaders[0]!.post)
+      ;[20, 21].forEach(loaders[1]!.post)
+    })
+    await world.advance(30_000)
+
+    expect(world.errors).toEqual([])
+    expect(nodes.map(({received}) => received)).toEqual([
+      [0, 1, 2],
+      [0, 1, 2],
+      [0, 1, 2],
+    ])
+    expect(channels[0]!.received).toEqual([0, 1])
+    expect(channels[1]!.received).toEqual([10, 11, 20, 21])
+    expect(nodes.map(retained)).toEqual([0, 0, 0])
+  })
 })

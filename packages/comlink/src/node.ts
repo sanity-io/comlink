@@ -543,6 +543,12 @@ export const createNodeMachine = <
         assertEvent(event, ['message.received', 'ack.received'])
         return !!context.protocol && event.message.data.channelId === context.channelId
       },
+      // Nodes that share a name all receive the acknowledgements of a connection
+      'is for this node': ({context, event}) => {
+        assertEvent(event, 'ack.received')
+        const {instanceId} = event.message.data
+        return instanceId === undefined || instanceId === context.instanceId
+      },
       // A handshake that can't start a session must not replace the current one
       'is handshake': ({event}) => {
         assertEvent(event, 'handshake.syn')
@@ -796,7 +802,7 @@ export const createNodeMachine = <
             },
           ],
           'ack.received': {
-            guard: 'is from peer',
+            guard: and(['is from peer', 'is for this node']),
             actions: 'process ack',
           },
           'heartbeat.received': {
