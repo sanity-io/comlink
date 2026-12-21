@@ -39,7 +39,13 @@ const isStillWaiting = (responseTimeout: number, elapsed: number) =>
       },
     )
     actor.start()
-    setTimeout(() => resolve(actor.getSnapshot().status === 'active'), elapsed)
+    setTimeout(() => {
+      const waiting = actor.getSnapshot().status === 'active'
+      // A request that is still waiting would keep its timer alive for weeks
+      actor.stop()
+      parent.stop()
+      resolve(waiting)
+    }, elapsed)
   })
 
 test('keeps waiting for a response when the timeout is longer than setTimeout supports', async () => {
