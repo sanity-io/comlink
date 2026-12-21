@@ -3,6 +3,7 @@ import {afterEach, describe, expect, test} from 'vitest'
 import {
   createConnection,
   createNode,
+  DELIVERY_PROTOCOL_VERSION,
   MSG_HANDSHAKE_ACK,
   MSG_HANDSHAKE_SYN,
   MSG_HANDSHAKE_SYN_ACK,
@@ -19,11 +20,14 @@ const NETWORK = {drop: 0, duplicate: 0, minDelay: 5, maxDelay: 5, stale: false}
 
 // Handshakes that advertise reliable delivery, but can't be used to start a session
 const MALFORMED: Array<[string, Wire]> = [
-  ['an infinite sequence number', {protocol: 1, seq: Number.POSITIVE_INFINITY}],
-  ['a negative sequence number', {protocol: 1, seq: -1}],
-  ['a fractional sequence number', {protocol: 1, seq: 0.5}],
-  ['a sequence number that is not a number', {protocol: 1, seq: '0'}],
-  ['no sequence number', {protocol: 1}],
+  [
+    'an infinite sequence number',
+    {protocol: DELIVERY_PROTOCOL_VERSION, seq: Number.POSITIVE_INFINITY},
+  ],
+  ['a negative sequence number', {protocol: DELIVERY_PROTOCOL_VERSION, seq: -1}],
+  ['a fractional sequence number', {protocol: DELIVERY_PROTOCOL_VERSION, seq: 0.5}],
+  ['a sequence number that is not a number', {protocol: DELIVERY_PROTOCOL_VERSION, seq: '0'}],
+  ['no sequence number', {protocol: DELIVERY_PROTOCOL_VERSION}],
   ['a protocol version that is not a number', {protocol: 1n, seq: 0}],
   ['a negative protocol version', {protocol: -1, seq: 0}],
   ['a fractional protocol version', {protocol: 0.5, seq: 0}],
@@ -151,42 +155,49 @@ describe('a node', () => {
     expect(world.errors).toEqual([])
     expect(node.state.node!.actor.getSnapshot().status).toBe('active')
     expect(node.state.statuses).toEqual(['idle', 'handshaking', 'connected'])
-    expect(node.state.node!.actor.getSnapshot().context).toMatchObject({channelId, protocol: 1})
+    expect(node.state.node!.actor.getSnapshot().context).toMatchObject({
+      channelId,
+      protocol: DELIVERY_PROTOCOL_VERSION,
+    })
     expect(toTop.ofType(MSG_HANDSHAKE_SYN_ACK)).toHaveLength(1)
     expect(controller.state.received).toEqual([0, 1])
     expect(node.state.received).toEqual([0])
   })
 
-  test.each([...MALFORMED, ['a channel id that is not a string', {protocol: 1, seq: 0}]] as Array<
-    [string, Wire]
-  >)('stays idle when it receives a syn with %s', async (description, fields) => {
-    const {world, top, frame, toTop, toFrame} = setup()
-    const stranger = world.load(top, () => {})
-    const node = startNode(world, frame)
-    await world.advance(10)
-    world.exec(node.realm, () => node.state.node!.post('to-controller', {n: 0}))
+  test.each([
+    ...MALFORMED,
+    ['a channel id that is not a string', {protocol: DELIVERY_PROTOCOL_VERSION, seq: 0}],
+  ] as Array<[string, Wire]>)(
+    'stays idle when it receives a syn with %s',
+    async (description, fields) => {
+      const {world, top, frame, toTop, toFrame} = setup()
+      const stranger = world.load(top, () => {})
+      const node = startNode(world, frame)
+      await world.advance(10)
+      world.exec(node.realm, () => node.state.node!.post('to-controller', {n: 0}))
 
-    const channelId = description.startsWith('a channel id') ? 42 : 'chn-forged'
-    toFrame.forge(stranger, syn(channelId, fields))
-    await world.advance(5_000)
+      const channelId = description.startsWith('a channel id') ? 42 : 'chn-forged'
+      toFrame.forge(stranger, syn(channelId, fields))
+      await world.advance(5_000)
 
-    expect(world.errors).toEqual([])
-    expect(node.state.node!.actor.getSnapshot().status).toBe('active')
-    expect(node.state.statuses).toEqual(['idle'])
-    expect(node.state.node!.actor.getSnapshot().context).toMatchObject({
-      channelId: null,
-      target: undefined,
-      targetOrigin: null,
-    })
-    expect(toTop.ofType(MSG_HANDSHAKE_SYN_ACK)).toEqual([])
+      expect(world.errors).toEqual([])
+      expect(node.state.node!.actor.getSnapshot().status).toBe('active')
+      expect(node.state.statuses).toEqual(['idle'])
+      expect(node.state.node!.actor.getSnapshot().context).toMatchObject({
+        channelId: null,
+        target: undefined,
+        targetOrigin: null,
+      })
+      expect(toTop.ofType(MSG_HANDSHAKE_SYN_ACK)).toEqual([])
 
-    // The message it retained is delivered once a controller shows up
-    const controller = startConnection(world, top, frame)
-    await world.advance(10)
-    world.exec(controller.realm, () => controller.state.conn!.connect())
-    await world.advance(5_000)
-    expect(controller.state.received).toEqual([0])
-  })
+      // The message it retained is delivered once a controller shows up
+      const controller = startConnection(world, top, frame)
+      await world.advance(10)
+      world.exec(controller.realm, () => controller.state.conn!.connect())
+      await world.advance(5_000)
+      expect(controller.state.received).toEqual([0])
+    },
+  )
 
   test('still connects to a controller that does not advertise reliable delivery', async () => {
     const {world, top, frame, toTop, toFrame} = setup()
@@ -215,8 +226,11 @@ describe('a node', () => {
 describe('a connection', () => {
   test.each([
     ...MALFORMED,
-    ['no instance id', {protocol: 1, seq: 0, instanceId: undefined}],
-    ['an instance id that is not a string', {protocol: 1, seq: 0, instanceId: 42}],
+    ['no instance id', {protocol: DELIVERY_PROTOCOL_VERSION, seq: 0, instanceId: undefined}],
+    [
+      'an instance id that is not a string',
+      {protocol: DELIVERY_PROTOCOL_VERSION, seq: 0, instanceId: 42},
+    ],
   ] as Array<[string, Wire]>)(
     'keeps handshaking when it receives a syn-ack with %s',
     async (_, fields) => {

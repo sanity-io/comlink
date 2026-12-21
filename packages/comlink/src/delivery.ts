@@ -53,10 +53,12 @@ export interface Peer<T> {
 
 /**
  * The session a handshake proposes. Peers that predate reliable delivery don't
- * advertise a protocol, and are sent messages without acknowledgements.
+ * advertise a protocol, and are sent messages without acknowledgements. So are
+ * the peers that advertise a version of it that is no longer spoken, which are
+ * `outdated`: they only do without when no protocol is advertised to them.
  */
 export type Session =
-  | {reliable: false}
+  | {reliable: false; outdated: boolean}
   | {reliable: true; protocol: number; peer: string; start: number}
 
 const isCount = (value: unknown): value is number =>
@@ -74,10 +76,13 @@ export const readSession = (
 ): Session | undefined => {
   const {protocol, seq} = handshake
   if (protocol === undefined) {
-    return {reliable: false}
+    return {reliable: false, outdated: false}
   }
   if (!isCount(protocol) || !protocol || !isCount(seq) || typeof peer !== 'string' || !peer) {
     return undefined
+  }
+  if (protocol < DELIVERY_PROTOCOL_VERSION) {
+    return {reliable: false, outdated: true}
   }
   return {
     reliable: true,
@@ -175,6 +180,15 @@ export const drain = <T>(
 ): {outbox: Outbox<T>; drained: Array<Sequenced<T> & {transmitted: boolean}>} => ({
   outbox: {...outbox, sent: outbox.next, entries: []},
   drained: outbox.entries.map((entry) => ({...entry, transmitted: entry.seq < outbox.sent})),
+})
+
+/**
+ * Removes the messages that were transmitted, for peers that stop
+ * acknowledging messages and would otherwise receive them a second time.
+ */
+export const conclude = <T>(outbox: Outbox<T>): Outbox<T> => ({
+  ...outbox,
+  entries: outbox.entries.filter(({seq}) => seq >= outbox.sent),
 })
 
 const MAX_REMEMBERED_PEERS = 64

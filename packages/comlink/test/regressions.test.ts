@@ -4,6 +4,7 @@ import {
   createConnection,
   createController,
   createNode,
+  DELIVERY_PROTOCOL_VERSION,
   MSG_HANDSHAKE_ACK,
   MSG_HANDSHAKE_SYN,
   type ChannelInstance,
@@ -395,7 +396,7 @@ describe('reliable delivery edge cases', () => {
         to: 'node',
         id: 'syn-without-source',
         channelId: 'chn-without-source',
-        protocol: 1,
+        protocol: DELIVERY_PROTOCOL_VERSION,
         seq: 0,
       },
     }
@@ -465,7 +466,7 @@ describe('reliable delivery edge cases', () => {
           to: 'node',
           id: 'syn-with-infinite-seq',
           channelId,
-          protocol: 1,
+          protocol: DELIVERY_PROTOCOL_VERSION,
           seq: Number.POSITIVE_INFINITY,
         },
       }

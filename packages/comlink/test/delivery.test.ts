@@ -1,14 +1,20 @@
 import * as fc from 'fast-check'
 import {describe, expect, test} from 'vitest'
 
-import {RETRANSMIT_TIMEOUT, RETRANSMIT_TIMEOUT_MAX} from '../src/constants'
+import {
+  DELIVERY_PROTOCOL_VERSION,
+  RETRANSMIT_TIMEOUT,
+  RETRANSMIT_TIMEOUT_MAX,
+} from '../src/constants'
 import {
   acknowledge,
   acknowledgeBy,
   append,
   backoff,
+  conclude,
   createInbox,
   createOutbox,
+  drain,
   inFlight,
   joinPeers,
   readSession,
@@ -190,6 +196,23 @@ describe('delivery', () => {
         expect(result.outbox.sent).toBe(outbox.sent)
       }),
     )
+  })
+
+  test('concludes what was transmitted, for peers that stop acknowledging messages', () => {
+    let outbox = createOutbox<string>()
+    for (const message of ['a', 'b', 'c', 'd']) outbox = append(outbox, message)
+    outbox = transmit(outbox, 2).outbox
+
+    const concluded = conclude(outbox)
+
+    expect(concluded.entries).toEqual([
+      {seq: 2, message: 'c'},
+      {seq: 3, message: 'd'},
+    ])
+    expect(inFlight(concluded)).toEqual([])
+    expect(unacknowledged(concluded)).toBe(2)
+    expect(drain(concluded).drained.map(({message}) => message)).toEqual(['c', 'd'])
+    expect(conclude(concluded)).toEqual(concluded)
   })
 
   test('keeps receive state across sessions with the same peer instance', () => {
@@ -414,16 +437,21 @@ describe('delivery', () => {
   })
 
   test('reads the session a handshake proposes', () => {
-    expect(readSession({}, 'peer-a')).toEqual({reliable: false})
-    expect(readSession({seq: 3}, undefined)).toEqual({reliable: false})
-    expect(readSession({protocol: 1, seq: 3}, 'peer-a')).toEqual({
+    const unreliable = {reliable: false, outdated: false}
+    expect(readSession({}, 'peer-a')).toEqual(unreliable)
+    expect(readSession({seq: 3}, undefined)).toEqual(unreliable)
+    expect(readSession({protocol: DELIVERY_PROTOCOL_VERSION, seq: 3}, 'peer-a')).toEqual({
       reliable: true,
-      protocol: 1,
+      protocol: DELIVERY_PROTOCOL_VERSION,
       peer: 'peer-a',
       start: 3,
     })
     // Later versions of the protocol are spoken to in this one
-    expect(readSession({protocol: 7, seq: 0}, 'peer-a')).toMatchObject({protocol: 1})
+    expect(readSession({protocol: 7, seq: 0}, 'peer-a')).toMatchObject({
+      protocol: DELIVERY_PROTOCOL_VERSION,
+    })
+    // Versions that are no longer spoken are not, and have to be told
+    expect(readSession({protocol: 1, seq: 3}, 'peer-a')).toEqual({reliable: false, outdated: true})
 
     // Reliable delivery can't start from anything else, nor is it safe to go without
     const invalid = [
@@ -438,15 +466,17 @@ describe('delivery', () => {
       true,
       {},
     ]
-    for (const value of invalid) {
-      expect(readSession({protocol: value, seq: 0}, 'peer-a')).toBeUndefined()
-      expect(readSession({protocol: 1, seq: value}, 'peer-a')).toBeUndefined()
+    for (const protocol of [1, DELIVERY_PROTOCOL_VERSION]) {
+      for (const value of invalid) {
+        expect(readSession({protocol: value, seq: 0}, 'peer-a')).toBeUndefined()
+        expect(readSession({protocol, seq: value}, 'peer-a')).toBeUndefined()
+      }
+      expect(readSession({protocol}, 'peer-a')).toBeUndefined()
+      for (const peer of [undefined, null, '', 42, {}]) {
+        expect(readSession({protocol, seq: 0}, peer)).toBeUndefined()
+      }
     }
     expect(readSession({protocol: 0, seq: 0}, 'peer-a')).toBeUndefined()
-    expect(readSession({protocol: 1}, 'peer-a')).toBeUndefined()
-    for (const peer of [undefined, null, '', 42, {}]) {
-      expect(readSession({protocol: 1, seq: 0}, peer)).toBeUndefined()
-    }
   })
 
   test('backs off exponentially up to a maximum', () => {

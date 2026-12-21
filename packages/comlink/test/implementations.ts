@@ -11,8 +11,8 @@ export {current}
 export const previous = legacy as unknown as Implementation
 
 /**
- * A release that speaks version 1 of the reliable delivery protocol. Its types
- * only differ in the internal state of its machines.
+ * A release that speaks version 1 of the reliable delivery protocol, which is
+ * no longer spoken. Its types only differ in the internal state of its machines.
  */
 export const outdated = protocol1 as unknown as typeof current
 

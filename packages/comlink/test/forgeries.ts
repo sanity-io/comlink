@@ -1,4 +1,5 @@
 import {
+  DELIVERY_PROTOCOL_VERSION,
   MSG_ACK,
   MSG_DISCONNECT,
   MSG_HANDSHAKE_ACK,
@@ -61,14 +62,14 @@ const common: Forgery[] = [
 export const nodeForgeries: Forgery[] = [
   ...common,
   // Handshakes that advertise reliable delivery without the means to start a session
-  ({channelId}) => ({type: MSG_HANDSHAKE_SYN, channelId, protocol: 1}),
-  () => ({type: MSG_HANDSHAKE_SYN, protocol: 1, seq: 0}),
-  () => ({type: MSG_HANDSHAKE_SYN, channelId: '', protocol: 1, seq: 0}),
-  () => ({type: MSG_HANDSHAKE_SYN, channelId: 7, protocol: 1, seq: 0}),
+  ({channelId}) => ({type: MSG_HANDSHAKE_SYN, channelId, protocol: DELIVERY_PROTOCOL_VERSION}),
+  () => ({type: MSG_HANDSHAKE_SYN, protocol: DELIVERY_PROTOCOL_VERSION, seq: 0}),
+  () => ({type: MSG_HANDSHAKE_SYN, channelId: '', protocol: DELIVERY_PROTOCOL_VERSION, seq: 0}),
+  () => ({type: MSG_HANDSHAKE_SYN, channelId: 7, protocol: DELIVERY_PROTOCOL_VERSION, seq: 0}),
   ...NOT_A_COUNT.map((seq): Forgery => ({channelId}) => ({
     type: MSG_HANDSHAKE_SYN,
     channelId,
-    protocol: 1,
+    protocol: DELIVERY_PROTOCOL_VERSION,
     seq,
   })),
   ...NOT_A_PROTOCOL.map((protocol): Forgery => ({channelId}) => ({
@@ -89,15 +90,37 @@ export const nodeForgeries: Forgery[] = [
 export const connectionForgeries: Forgery[] = [
   ...common,
   // Handshakes that advertise reliable delivery without the means to start a session
-  ({channelId, instanceId}) => ({type: MSG_HANDSHAKE_SYN_ACK, channelId, instanceId, protocol: 1}),
-  ({channelId}) => ({type: MSG_HANDSHAKE_SYN_ACK, channelId, protocol: 1, seq: 0}),
-  ({channelId}) => ({type: MSG_HANDSHAKE_SYN_ACK, channelId, instanceId: '', protocol: 1, seq: 0}),
-  ({channelId}) => ({type: MSG_HANDSHAKE_SYN_ACK, channelId, instanceId: 7, protocol: 1, seq: 0}),
+  ({channelId, instanceId}) => ({
+    type: MSG_HANDSHAKE_SYN_ACK,
+    channelId,
+    instanceId,
+    protocol: DELIVERY_PROTOCOL_VERSION,
+  }),
+  ({channelId}) => ({
+    type: MSG_HANDSHAKE_SYN_ACK,
+    channelId,
+    protocol: DELIVERY_PROTOCOL_VERSION,
+    seq: 0,
+  }),
+  ({channelId}) => ({
+    type: MSG_HANDSHAKE_SYN_ACK,
+    channelId,
+    instanceId: '',
+    protocol: DELIVERY_PROTOCOL_VERSION,
+    seq: 0,
+  }),
+  ({channelId}) => ({
+    type: MSG_HANDSHAKE_SYN_ACK,
+    channelId,
+    instanceId: 7,
+    protocol: DELIVERY_PROTOCOL_VERSION,
+    seq: 0,
+  }),
   ...NOT_A_COUNT.map((seq): Forgery => ({channelId, instanceId}) => ({
     type: MSG_HANDSHAKE_SYN_ACK,
     channelId,
     instanceId,
-    protocol: 1,
+    protocol: DELIVERY_PROTOCOL_VERSION,
     seq,
   })),
   ...NOT_A_PROTOCOL.map((protocol): Forgery => ({channelId, instanceId}) => ({
@@ -114,9 +137,14 @@ export const connectionForgeries: Forgery[] = [
   ({channelId}) => ({type: MSG_ACK, channelId, ack: 1}),
   ({channelId}) => ({type: 'forged', channelId, seq: 0}),
   // Announcements of nodes that don't exist
-  () => ({type: MSG_HEARTBEAT, instanceId: OTHER_INSTANCE, protocol: 1}),
+  () => ({type: MSG_HEARTBEAT, instanceId: OTHER_INSTANCE, protocol: DELIVERY_PROTOCOL_VERSION}),
   // Messages that only connections send
-  ({channelId}) => ({type: MSG_HANDSHAKE_SYN, channelId, protocol: 1, seq: 0}),
+  ({channelId}) => ({
+    type: MSG_HANDSHAKE_SYN,
+    channelId,
+    protocol: DELIVERY_PROTOCOL_VERSION,
+    seq: 0,
+  }),
   ({channelId}) => ({type: MSG_HANDSHAKE_ACK, channelId}),
   ({channelId}) => ({type: MSG_DISCONNECT, channelId}),
 ]
