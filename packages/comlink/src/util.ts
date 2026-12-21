@@ -1,6 +1,6 @@
-/** Throws if `value` cannot be sent with `postMessage`. */
-export function assertCloneable(value: unknown): void {
-  structuredClone(value)
+/** Returns a clone of `value`, or throws if it cannot be sent with `postMessage`. */
+export function cloneMessage<T>(value: T): T {
+  return structuredClone(value)
 }
 
 // Returns Promise.withResolvers or polyfill if unavailable
