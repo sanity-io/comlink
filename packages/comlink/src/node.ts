@@ -57,7 +57,7 @@ import type {
   StatusEmitEvent,
   WithoutResponse,
 } from './types'
-import {cloneMessage, createPromiseWithResolvers} from './util'
+import {createPromiseWithResolvers} from './util'
 
 /**
  * @public
@@ -916,7 +916,7 @@ export const createNode = <TSends extends Message, TReceives extends Message>(
     type: TType,
     data?: TMessage['data'],
   ) => {
-    const _data = cloneMessage({type, data} as WithoutResponse<TMessage>)
+    const _data = structuredClone({type, data} as WithoutResponse<TMessage>)
     actor.send({type: 'post', data: _data})
   }
 
@@ -934,7 +934,7 @@ export const createNode = <TSends extends Message, TReceives extends Message>(
     const resolvable = createPromiseWithResolvers<TSends['response']>()
     let _data: WithoutResponse<TMessage>
     try {
-      _data = cloneMessage({type, data} as WithoutResponse<TMessage>)
+      _data = structuredClone({type, data} as WithoutResponse<TMessage>)
     } catch (error) {
       resolvable.reject(error)
       return resolvable.promise as never
