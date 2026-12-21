@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.2.4
+
+### Patch Changes
+
+- [#120](https://github.com/sanity-io/comlink/pull/120) [`08bac24`](https://github.com/sanity-io/comlink/commit/08bac2439e8e8a0b6552dabca91dfd28e14d67cb) Thanks [@squiggler-app](https://github.com/apps/squiggler-app)! - fix(deps): update dependency @sanity/visual-editing-types to ^2.1.1
+
+- [#136](https://github.com/sanity-io/comlink/pull/136) [`75bf704`](https://github.com/sanity-io/comlink/commit/75bf7044c36a410f8fd7379cf75f18449c8d456a) Thanks [@squiggler-app](https://github.com/apps/squiggler-app)! - fix(deps): update dependency @sanity/client to ^7.28.0
+- Updated dependencies [[`f33ac7a`](https://github.com/sanity-io/comlink/commit/f33ac7ae62c61261d245ed142df993af8aa09cfe)]:
+  - @sanity/comlink@4.1.0
+
 ## 2.2.3
 
 ### Patch Changes
