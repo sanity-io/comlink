@@ -193,8 +193,8 @@ catalogs:
       specifier: 7.0.2
       version: 7.0.2
     xstate:
-      specifier: ^5.32.5
-      version: 5.32.5
+      specifier: ^5.33.5
+      version: 5.33.5
 
 importers:
 
@@ -230,7 +230,7 @@ importers:
     dependencies:
       '@xstate/react':
         specifier: ^6.1.0
-        version: 6.1.0(@types/react@19.3.4)(react@19.3.1)(xstate@5.32.5)
+        version: 6.1.0(@types/react@19.3.4)(react@19.3.1)(xstate@5.33.5)
       react:
         specifier: 19.3.1
         version: 19.3.1
@@ -291,7 +291,7 @@ importers:
         version: 14.0.3
       xstate:
         specifier: 'catalog:'
-        version: 5.32.5
+        version: 5.33.5
     devDependencies:
       '@sanity/pkg-utils':
         specifier: 'catalog:'
@@ -325,7 +325,7 @@ importers:
         version: 2.1.1(@sanity/client@8.18.0(vitest@5.1.2(@types/node@26.6.12)(vite@8.4.5(@types/node@26.6.12)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.16)(yaml@2.9.0))))
       xstate:
         specifier: 'catalog:'
-        version: 5.32.5
+        version: 5.33.5
     devDependencies:
       '@sanity/pkg-utils':
         specifier: 'catalog:'
@@ -2622,8 +2622,8 @@ packages:
     engines: {node: '>=20.11'}
     hasBin: true
 
-  xstate@5.32.5:
-    resolution: {integrity: sha512-ULazi1oe6wGrXl0Frb6otSlkm5HLifbbVTkMk5kkSKqz4TkxJaVpnl6jOJwKeid3ORPxYyZQgNLUSYX9q65SIA==}
+  xstate@5.33.5:
+    resolution: {integrity: sha512-i6lL5nZqAUo98TfvOsRETUJS9tlXfcmDuNuyZyNCIR8jIdVorqoMcce5pGyWwA6g2aagtWobCrMsNbd93xgjhg==}
 
   yallist@3.1.1:
     resolution: {integrity: sha512-a4UGQaWPH59mOXUYnAG2ewncQS4i4F43Tv3JoAM+s2VDAmS9NsK8GpDMLrCHPksFT7h3K6TOoUNn2pb7RoXx4g==}
@@ -3406,7 +3406,7 @@ snapshots:
     dependencies:
       rxjs: 7.8.2
       uuid: 13.0.2
-      xstate: 5.32.5
+      xstate: 5.33.5
 
   '@sanity/parse-package-json@2.3.8':
     dependencies:
@@ -3724,13 +3724,13 @@ snapshots:
 
   '@vitest/spy@5.1.2': {}
 
-  '@xstate/react@6.1.0(@types/react@19.3.4)(react@19.3.1)(xstate@5.32.5)':
+  '@xstate/react@6.1.0(@types/react@19.3.4)(react@19.3.1)(xstate@5.33.5)':
     dependencies:
       react: 19.3.1
       use-isomorphic-layout-effect: 1.2.1(@types/react@19.3.4)(react@19.3.1)
       use-sync-external-store: 1.6.0(react@19.3.1)
     optionalDependencies:
-      xstate: 5.32.5
+      xstate: 5.33.5
     transitivePeerDependencies:
       - '@types/react'
 
@@ -4562,7 +4562,7 @@ snapshots:
 
   why-is-node-running@3.2.1: {}
 
-  xstate@5.32.5: {}
+  xstate@5.33.5: {}
 
   yallist@3.1.1: {}
 
