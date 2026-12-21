@@ -134,3 +134,24 @@ test('rejects in-flight fetches when the node is stopped', async () => {
   await world.advance(10_000)
   expect(await outcome).toBe('Request stopped')
 })
+
+test('rejects fetches aborted right after they were transmitted, before they await a response', async () => {
+  const {world, frameRealm, handled, node} = setup(0)
+  await world.advance(1_000)
+
+  const controller = new AbortController()
+  const outcome = world.exec(frameRealm, () => {
+    const result = node()
+      .fetch('fetch', {n: 0}, {signal: controller.signal})
+      .then(
+        () => 'resolved',
+        (error: Error) => error.message,
+      )
+    controller.abort()
+    return result
+  })
+
+  await world.advance(10_000)
+  expect(await outcome).toBe('Request aborted')
+  expect(handled).toEqual([0])
+})

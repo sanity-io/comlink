@@ -1,3 +1,5 @@
+import type {AnyActorRef} from 'xstate'
+
 import type * as Comlink from '../../src'
 import {createConnectionMachine} from '../../src'
 import {
@@ -349,7 +351,11 @@ export const runScenario = async (
             `${label} retains ${outbox.entries.length} unacknowledged, ${inbox.pending.length} out of order and ${handshakeBuffer.length} handshake messages`,
           )
         }
-        const leakedRequests = Object.keys(children).filter((id) => id.startsWith('req-'))
+        // Requests still awaiting a response are in flight, only completed ones are leaked
+        const leakedRequests = Object.entries(children).filter(
+          ([id, request]) =>
+            id.startsWith('req-') && (request as AnyActorRef).getSnapshot().status === 'done',
+        )
         if (leakedRequests.length) {
           violate('leaked', `${label} retains ${leakedRequests.length} completed request actors`)
         }

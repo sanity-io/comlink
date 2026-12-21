@@ -362,7 +362,7 @@ export const createNodeMachine = <
       'establish session': assign(({context, event}) => {
         assertEvent(event, 'handshake.syn')
         const {channelId, protocol, seq} = event.message.data
-        if (!protocol || typeof seq !== 'number') {
+        if (!protocol || typeof seq !== 'number' || !Number.isSafeInteger(seq)) {
           return {protocol: undefined}
         }
         const {inbox, history} = switchInboxPeer(
@@ -536,7 +536,10 @@ export const createNodeMachine = <
       }),
     },
     guards: {
-      'hasSource': ({context}) => context.target !== null,
+      'has source': ({event}) => {
+        assertEvent(event, 'handshake.syn')
+        return !!event.message.source
+      },
       'has reliable delivery': ({context}) => !!context.protocol,
       'has unacknowledged messages': ({context}) => inFlight(context.outbox).length > 0,
       'is from peer': ({context, event}) => {
@@ -601,6 +604,7 @@ export const createNodeMachine = <
         actions: 'withdraw message',
       },
       'handshake.syn': {
+        guard: 'has source',
         actions: ['set connection config', 'establish session'],
         target: '.handshaking',
       },
@@ -642,7 +646,6 @@ export const createNodeMachine = <
         },
       },
       handshaking: {
-        guard: 'hasSource',
         entry: [
           'reset attempts',
           'send handshake syn ack',
@@ -887,7 +890,10 @@ export const createNode = <TSends extends Message, TReceives extends Message>(
     }
   }
 
-  let cachedStatus: Exclude<Status, 'disconnected'>
+  let cachedStatus: Exclude<Status, 'disconnected'> | undefined
+  actor.on('status', (event: StatusEmitEvent & {status: Exclude<Status, 'disconnected'>}) => {
+    cachedStatus = event.status
+  })
   const onStatus = (
     handler: (status: Exclude<Status, 'disconnected'>) => void,
     filter?: Exclude<Status, 'disconnected'>,
@@ -895,7 +901,6 @@ export const createNode = <TSends extends Message, TReceives extends Message>(
     const subscription = actor.on(
       'status',
       (event: StatusEmitEvent & {status: Exclude<Status, 'disconnected'>}) => {
-        cachedStatus = event.status
         if (filter && event.status !== filter) {
           return
         }
@@ -904,8 +909,8 @@ export const createNode = <TSends extends Message, TReceives extends Message>(
       },
     )
 
-    // Call the handler immediately with the current status, if we have one
-    if (cachedStatus) {
+    // Call the handler immediately with the current status, if it matches the filter
+    if (cachedStatus && (!filter || cachedStatus === filter)) {
       handler(cachedStatus)
     }
 
@@ -976,7 +981,11 @@ export const createNode = <TSends extends Message, TReceives extends Message>(
   })
 
   const stop = () => {
+    const {buffer, outbox} = actor.getSnapshot().context
     actor.stop()
+    // Messages beyond the delivery window have no request actor to settle them
+    const pending = [...buffer, ...outbox.entries.map(({message}) => message)]
+    pending.forEach(({resolvable}) => resolvable?.reject(new Error('Request stopped')))
   }
 
   const start = () => {

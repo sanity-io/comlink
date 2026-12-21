@@ -54,8 +54,12 @@ function App() {
   const onSend = useCallback(
     async (message: string) => {
       if (!node) return
-      const response = await node.fetch('node', {message})
-      console.log('response!', response)
+      try {
+        const response = await node.fetch('node', {message})
+        console.log('response!', response)
+      } catch (error) {
+        console.log('no response!', error)
+      }
     },
     [node],
   )
