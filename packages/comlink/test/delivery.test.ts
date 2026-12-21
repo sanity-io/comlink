@@ -1,0 +1,216 @@
+import * as fc from 'fast-check'
+import {describe, expect, test} from 'vitest'
+
+import {RETRANSMIT_TIMEOUT, RETRANSMIT_TIMEOUT_MAX} from '../src/constants'
+import {
+  acknowledge,
+  append,
+  backoff,
+  createInbox,
+  createOutbox,
+  inFlight,
+  receive,
+  resetInbox,
+  transmit,
+  unacknowledged,
+  withdraw,
+  type Inbox,
+  type Outbox,
+  type Sequenced,
+} from '../src/delivery'
+
+type Step =
+  | {op: 'post'; count: number}
+  | {op: 'transmit'}
+  | {op: 'retransmit'}
+  | {op: 'deliver'; pick: number; keep: boolean}
+  | {op: 'drop'; pick: number}
+  | {op: 'ack'; pick: number; keep: boolean}
+
+const stepArbitrary: fc.Arbitrary<Step> = fc.oneof(
+  fc.record({op: fc.constant('post'), count: fc.integer({min: 1, max: 5})}),
+  fc.record({op: fc.constant('transmit')}),
+  fc.record({op: fc.constant('retransmit')}),
+  // `keep` leaves a copy behind, which is delivered again later
+  fc.record({op: fc.constant('deliver'), pick: fc.nat(), keep: fc.boolean()}),
+  fc.record({op: fc.constant('drop'), pick: fc.nat()}),
+  fc.record({op: fc.constant('ack'), pick: fc.nat(), keep: fc.boolean()}),
+)
+
+const take = <T>(items: T[], pick: number, keep: boolean): T | undefined => {
+  if (!items.length) return undefined
+  const index = pick % items.length
+  const item = items[index]
+  if (!keep) items.splice(index, 1)
+  return item
+}
+
+/**
+ * A sender and receiver connected by links that lose, duplicate and reorder
+ * packets in both directions.
+ */
+const simulate = (steps: Step[], window: number) => {
+  let outbox: Outbox<number> = createOutbox()
+  let inbox: Inbox<number> = createInbox()
+  const delivered: number[] = []
+  const packets: Sequenced<number>[] = []
+  const acks: number[] = []
+  let posted = 0
+
+  const send = () => {
+    const result = transmit(outbox, window)
+    outbox = result.outbox
+    packets.push(...result.transmitted)
+  }
+  const accept = (packet: Sequenced<number>) => {
+    const result = receive(inbox, packet.seq, packet.message, window)
+    inbox = result.inbox
+    delivered.push(...result.delivered)
+    acks.push(inbox.next)
+  }
+  const confirm = (ack: number) => {
+    outbox = acknowledge(outbox, ack).outbox
+  }
+
+  for (const step of steps) {
+    switch (step.op) {
+      case 'post':
+        for (let index = 0; index < step.count; index++) outbox = append(outbox, posted++)
+        break
+      case 'transmit':
+        send()
+        break
+      case 'retransmit':
+        packets.push(...inFlight(outbox))
+        break
+      case 'deliver': {
+        const packet = take(packets, step.pick, step.keep)
+        if (packet) accept(packet)
+        break
+      }
+      case 'drop':
+        take(packets, step.pick, false)
+        break
+      case 'ack': {
+        const ack = take(acks, step.pick, step.keep)
+        if (ack !== undefined) confirm(ack)
+        break
+      }
+      default:
+        step satisfies never
+    }
+  }
+
+  // Once the links stop misbehaving, retransmissions deliver everything
+  for (let round = 0; outbox.entries.length && round < posted + 1; round++) {
+    packets.splice(0, packets.length, ...inFlight(outbox))
+    send()
+    for (const packet of packets.splice(0)) accept(packet)
+    for (const ack of acks.splice(0)) confirm(ack)
+  }
+
+  return {delivered, posted, outbox, inbox}
+}
+
+describe('delivery', () => {
+  test('delivers every message exactly once and in order over lossy, duplicating and reordering links', async () => {
+    await fc.assert(
+      fc.property(
+        fc.array(stepArbitrary, {maxLength: 300}),
+        fc.integer({min: 1, max: 16}),
+        (steps, window) => {
+          const {delivered, posted, outbox, inbox} = simulate(steps, window)
+          expect(delivered).toEqual(Array.from({length: posted}, (_, index) => index))
+          expect(outbox.entries).toEqual([])
+          expect(inbox.pending).toEqual([])
+        },
+      ),
+    )
+  })
+
+  test('keeps at most a window of unacknowledged messages in flight', async () => {
+    await fc.assert(
+      fc.property(fc.integer({min: 0, max: 50}), fc.integer({min: 1, max: 16}), (count, window) => {
+        let outbox = createOutbox<number>()
+        for (let index = 0; index < count; index++) outbox = append(outbox, index)
+        const {outbox: next, transmitted} = transmit(outbox, window)
+        expect(transmitted.map(({seq}) => seq)).toEqual(
+          Array.from({length: Math.min(count, window)}, (_, index) => index),
+        )
+        expect(transmit(next, window).transmitted).toEqual([])
+      }),
+    )
+  })
+
+  test('ignores acknowledgements that are stale, premature or malformed', async () => {
+    await fc.assert(
+      fc.property(
+        fc.integer({min: 1, max: 20}),
+        fc.oneof(fc.integer({min: -5, max: 40}), fc.double(), fc.constant(Number.NaN)),
+        (count, ack) => {
+          let outbox = createOutbox<number>()
+          for (let index = 0; index < count; index++) outbox = append(outbox, index)
+          outbox = transmit(outbox, Math.ceil(count / 2)).outbox
+          const result = acknowledge(outbox, ack)
+          const valid = Number.isSafeInteger(ack) && ack > 0 && ack <= outbox.sent
+          expect(result.progressed).toBe(valid)
+          expect(unacknowledged(result.outbox)).toBe(valid ? ack : 0)
+        },
+      ),
+    )
+  })
+
+  test('withdraws only messages that were never transmitted, keeping the sequence contiguous', async () => {
+    await fc.assert(
+      fc.property(fc.integer({min: 1, max: 20}), fc.nat(), fc.nat(), (count, transmitted, pick) => {
+        let outbox = createOutbox<number>()
+        for (let index = 0; index < count; index++) outbox = append(outbox, index)
+        outbox = transmit(outbox, transmitted % (count + 1) || 1).outbox
+        const target = pick % count
+        const result = withdraw(outbox, (message) => message === target)
+
+        if (target < outbox.sent) {
+          expect(result).toEqual({outbox, withdrawn: undefined})
+          return
+        }
+        expect(result.withdrawn).toBe(target)
+        expect(result.outbox.entries.map(({message}) => message)).toEqual(
+          Array.from({length: count}, (_, index) => index).filter((index) => index !== target),
+        )
+        expect(result.outbox.entries.map(({seq}) => seq)).toEqual(
+          Array.from({length: count - 1}, (_, index) => index),
+        )
+        expect(result.outbox.next).toBe(count - 1)
+        expect(result.outbox.sent).toBe(outbox.sent)
+      }),
+    )
+  })
+
+  test('keeps receive state across sessions with the same peer instance', () => {
+    let inbox = createInbox<string>()
+    inbox = resetInbox(inbox, 'peer-a', 0)
+    inbox = receive(inbox, 0, 'a0').inbox
+    inbox = receive(inbox, 2, 'a2').inbox
+
+    // A new session with the same instance doesn't deliver message 0 again
+    inbox = resetInbox(inbox, 'peer-a', 0)
+    expect(receive(inbox, 0, 'a0').delivered).toEqual([])
+    expect(receive(inbox, 1, 'a1').delivered).toEqual(['a1', 'a2'])
+
+    // A new instance starts from scratch
+    const fresh = resetInbox(inbox, 'peer-b', 0)
+    expect(fresh).toEqual({peer: 'peer-b', next: 0, pending: []})
+    expect(receive(fresh, 0, 'b0').delivered).toEqual(['b0'])
+  })
+
+  test('backs off exponentially up to a maximum', () => {
+    expect([0, 1, 2, 3, 4, 10].map(backoff)).toEqual([
+      RETRANSMIT_TIMEOUT,
+      RETRANSMIT_TIMEOUT * 2,
+      RETRANSMIT_TIMEOUT * 4,
+      RETRANSMIT_TIMEOUT_MAX,
+      RETRANSMIT_TIMEOUT_MAX,
+      RETRANSMIT_TIMEOUT_MAX,
+    ])
+  })
+})

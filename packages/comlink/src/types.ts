@@ -1,4 +1,5 @@
 import {
+  MSG_ACK,
   MSG_DISCONNECT,
   MSG_HANDSHAKE_ACK,
   MSG_HANDSHAKE_SYN,
@@ -37,9 +38,29 @@ export interface Message {
 }
 
 /**
+ * Fields used for reliable delivery between peers that both advertise support
+ * for it during the handshake. Peers without support ignore them.
  * @public
  */
-export interface RequestData<TSends extends Message> {
+export interface DeliveryMetadata {
+  /** Reliable delivery protocol version, advertised during the handshake */
+  protocol?: number
+  /** Identifies the instance of the sending node, which changes when it reloads */
+  instanceId?: string
+  /**
+   * Sequence number of a message. During the handshake, the sequence number
+   * the peer should expect next.
+   */
+  seq?: number
+  /** Cumulative acknowledgement: the next sequence number expected from the peer */
+  ack?: number
+}
+
+/**
+ * @public
+ */
+export interface RequestData<TSends extends Message> extends DeliveryMetadata {
+  id?: string
   data?: MessageData
   expectResponse?: boolean
   responseTo?: string
@@ -56,6 +77,17 @@ export interface RequestData<TSends extends Message> {
  * @public
  */
 export type WithoutResponse<TMessage extends Message> = Omit<TMessage, 'response'>
+
+/**
+ * A message retained by its sender until the peer acknowledges it.
+ * @public
+ */
+export interface OutgoingMessage {
+  id: string
+  type: MessageType
+  data?: MessageData
+  responseTo?: string
+}
 
 /**
  * @public
@@ -119,7 +151,7 @@ export type InternalEmitEvent<TSends extends Message, TReceives extends Message>
 /**
  * @public
  */
-export type ProtocolMessage<TMessage extends Message = Message> = {
+export type ProtocolMessage<TMessage extends Message = Message> = DeliveryMetadata & {
   id: string
   channelId: string
   data?: TMessage['data']
@@ -166,6 +198,7 @@ export type HandshakeMessageType =
  * @internal
  */
 export type InternalMessageType =
+  | typeof MSG_ACK
   | typeof MSG_DISCONNECT
   | typeof MSG_HANDSHAKE_ACK
   | typeof MSG_HANDSHAKE_SYN

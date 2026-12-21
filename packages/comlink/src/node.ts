@@ -1,10 +1,12 @@
 import {v4 as uuid} from 'uuid'
 import {
+  and,
   assertEvent,
   assign,
   createActor,
   emit,
   enqueueActions,
+  not,
   raise,
   setup,
   stopChild,
@@ -13,8 +15,10 @@ import {
 
 import {createListenLogic, listenInputFromContext} from './common'
 import {
+  DELIVERY_PROTOCOL_VERSION,
   DOMAIN,
   FETCH_TIMEOUT_DEFAULT,
+  MSG_ACK,
   MSG_DISCONNECT,
   MSG_HANDSHAKE_ACK,
   MSG_HANDSHAKE_SYN,
@@ -22,6 +26,23 @@ import {
   MSG_HEARTBEAT,
   MSG_RESPONSE,
 } from './constants'
+import {
+  acknowledge,
+  append,
+  backoff,
+  createInbox,
+  createOutbox,
+  drain,
+  inFlight,
+  receive,
+  resetInbox,
+  transmit,
+  unacknowledged,
+  withdraw,
+  type Inbox,
+  type Outbox,
+  type Sequenced,
+} from './delivery'
 import {createRequestMachine, type RequestActorRef} from './request'
 import type {
   BufferAddedEmitEvent,
@@ -30,6 +51,7 @@ import type {
   HeartbeatMessage,
   Message,
   MessageEmitEvent,
+  OutgoingMessage,
   ProtocolMessage,
   RequestData,
   Status,
@@ -92,6 +114,58 @@ export type Node<TSends extends Message, TReceives extends Message> = {
   stop: () => void
 }
 
+interface NodeRequestOptions {
+  responseTimeout?: number
+  signal?: AbortSignal
+  suppressWarnings?: boolean
+}
+
+/**
+ * A message retained by a node until acknowledged, along with the pending
+ * response of a fetch.
+ * @public
+ */
+export interface NodeOutgoingMessage<TSends extends Message> extends OutgoingMessage {
+  resolvable?: PromiseWithResolvers<TSends['response']>
+  options?: NodeRequestOptions
+}
+
+// Messages of the main window that a node may announce itself to. Announcements
+// carry no data, and old controllers ignore them.
+const announcementTargets = (): Set<MessageEventSource> => {
+  const targets = new Set<MessageEventSource>()
+  if (typeof window === 'undefined') {
+    return targets
+  }
+  if (window.parent && window.parent !== window) {
+    targets.add(window.parent)
+  }
+  if (window.opener) {
+    targets.add(window.opener)
+  }
+  return targets
+}
+
+// Only the first transmission of a fetch awaits its response, retransmissions
+// reuse its message id so the response resolves the original request
+const toRequest =
+  <TSends extends Message>(first: boolean) =>
+  ({seq, message}: Sequenced<NodeOutgoingMessage<TSends>>): RequestData<TSends> => {
+    const {resolvable, options, ...rest} = message
+    return first && resolvable
+      ? {...rest, seq, expectResponse: true, resolvable, options}
+      : {...rest, seq}
+  }
+
+const MESSAGE_EXCLUDES = [
+  MSG_ACK,
+  MSG_DISCONNECT,
+  MSG_HANDSHAKE_SYN,
+  MSG_HANDSHAKE_SYN_ACK,
+  MSG_HANDSHAKE_ACK,
+  MSG_HEARTBEAT,
+]
+
 /**
  * @public
  */
@@ -103,6 +177,7 @@ export const createNodeMachine = <
   const nodeMachine = setup({
     types: {} as {
       children: {
+        'listen for acks': 'listen'
         'listen for disconnect': 'listen'
         'listen for handshake ack': 'listen'
         'listen for handshake syn': 'listen'
@@ -110,6 +185,8 @@ export const createNodeMachine = <
         'listen for messages': 'listen'
       }
       context: {
+        /** Consecutive announcements or handshake replies without a response */
+        attempts: number
         buffer: Array<{
           data: TSendsWithoutResponse
           resolvable?: PromiseWithResolvers<TSends['response']>
@@ -129,8 +206,14 @@ export const createNodeMachine = <
           type: 'message.received'
           message: MessageEvent<ProtocolMessage<TReceives>>
         }>
+        inbox: Inbox<ProtocolMessage<TReceives>>
+        instanceId: string
         name: string
+        outbox: Outbox<NodeOutgoingMessage<TSends>>
+        /** Reliable delivery protocol version negotiated with the current peer */
+        protocol: number | undefined
         requests: Array<RequestActorRef<TSends>>
+        retransmits: number
         target: MessageEventSource | undefined
         targetOrigin: string | null
       }
@@ -141,6 +224,7 @@ export const createNodeMachine = <
         | MessageEmitEvent<TReceives>
         | (StatusEmitEvent & {status: Exclude<Status, 'disconnected'>})
       events:
+        | {type: 'ack.received'; message: MessageEvent<ProtocolMessage>}
         | {type: 'heartbeat.received'; message: MessageEvent<ProtocolMessage<HeartbeatMessage>>}
         | {type: 'message.received'; message: MessageEvent<ProtocolMessage<TReceives>>}
         | {type: 'handshake.syn'; message: MessageEvent<ProtocolMessage<TReceives>>}
@@ -148,11 +232,7 @@ export const createNodeMachine = <
             type: 'post'
             data: TSendsWithoutResponse
             resolvable?: PromiseWithResolvers<TSends['response']>
-            options?: {
-              responseTimeout?: number
-              signal?: AbortSignal
-              suppressWarnings?: boolean
-            }
+            options?: NodeRequestOptions
           }
         | {type: 'request.aborted'; requestId: string}
         | {type: 'request.failed'; requestId: string}
@@ -163,6 +243,8 @@ export const createNodeMachine = <
             responseTo: string | undefined
           }
         | {type: 'request'; data: RequestData<TSends> | RequestData<TSends>[]} // @todo align with 'post' type
+        | {type: 'retransmit.reset'}
+        | {type: 'fetch.aborted'; resolvable: PromiseWithResolvers<TSends['response']>}
       input: NodeInput
     },
     actors: {
@@ -170,33 +252,149 @@ export const createNodeMachine = <
       listen: createListenLogic(),
     },
     actions: {
+      'announce': assign({
+        requests: ({context, self, spawn}) => {
+          const sources = announcementTargets()
+          if (!sources.size) {
+            return context.requests
+          }
+          const request = spawn('requestMachine', {
+            id: `req-${uuid()}`,
+            input: {
+              channelId: context.channelId ?? '',
+              domain: context.domain,
+              from: context.name,
+              instanceId: context.instanceId,
+              parentRef: self,
+              protocol: DELIVERY_PROTOCOL_VERSION,
+              sources,
+              targetOrigin: '*',
+              to: context.connectTo,
+              type: MSG_HEARTBEAT,
+            },
+          })
+          return [...context.requests, request]
+        },
+      }),
       'buffer handshake': assign({
         handshakeBuffer: ({event, context}) => {
           assertEvent(event, 'message.received')
           return [...context.handshakeBuffer, event]
         },
       }),
-      'buffer message': enqueueActions(({enqueue}) => {
-        enqueue.assign({
-          buffer: ({event, context}) => {
-            assertEvent(event, 'post')
-            return [
-              ...context.buffer,
-              {
-                data: event.data,
-                resolvable: event.resolvable,
-                options: event.options,
-              },
-            ]
-          },
+      'buffer message': enqueueActions(({enqueue: enqueueAction, event}) => {
+        assertEvent(event, 'post')
+        enqueueAction.assign({
+          buffer: ({context}) => [
+            ...context.buffer,
+            {
+              data: event.data,
+              resolvable: event.resolvable,
+              options: event.options,
+            },
+          ],
+          outbox: ({context}) =>
+            append(context.outbox, {
+              ...event.data,
+              id: `msg-${uuid()}`,
+              resolvable: event.resolvable,
+              options: event.options,
+            }),
         })
-        enqueue.emit(({event}) => {
+        enqueueAction.emit({
+          type: 'buffer.added',
+          message: event.data,
+        } satisfies BufferAddedEmitEvent<TSendsWithoutResponse>)
+      }),
+      'enqueue message': assign({
+        outbox: ({context, event}) => {
           assertEvent(event, 'post')
-          return {
-            type: 'buffer.added',
-            message: event.data,
-          } satisfies BufferAddedEmitEvent<TSendsWithoutResponse>
+          return append(context.outbox, {
+            ...event.data,
+            id: `msg-${uuid()}`,
+            resolvable: event.resolvable,
+            options: event.options,
+          })
+        },
+      }),
+      'transmit': enqueueActions(({context, enqueue: enqueueAction}) => {
+        const {outbox, transmitted} = transmit(context.outbox)
+        if (!transmitted.length) return
+        enqueueAction.assign({outbox})
+        enqueueAction.raise({type: 'request', data: transmitted.map(toRequest<TSends>(true))})
+      }),
+      'retransmit': enqueueActions(({context, enqueue: enqueueAction}) => {
+        enqueueAction.assign({retransmits: context.retransmits + 1})
+        enqueueAction.raise({
+          type: 'request',
+          data: inFlight(context.outbox).map(toRequest<TSends>(false)),
         })
+      }),
+      'flush': enqueueActions(({context, enqueue: enqueueAction}) => {
+        if (context.protocol) {
+          // The peer may be a new instance, so everything unacknowledged is resent
+          const {outbox, transmitted} = transmit(context.outbox)
+          enqueueAction.assign({outbox, retransmits: 0})
+          enqueueAction.raise({
+            type: 'request',
+            data: [
+              ...inFlight(context.outbox).map(toRequest<TSends>(false)),
+              ...transmitted.map(toRequest<TSends>(true)),
+            ],
+          })
+        } else {
+          const {outbox, drained} = drain(context.outbox)
+          enqueueAction.assign({outbox, retransmits: 0})
+          enqueueAction.raise({
+            type: 'request',
+            data: drained.map(({seq, message, transmitted}) => {
+              const {seq: _, ...request} = toRequest<TSends>(!transmitted)({seq, message})
+              return request
+            }),
+          })
+        }
+        enqueueAction.emit({
+          type: 'buffer.flushed',
+          messages: context.buffer.map(({data}) => data),
+        } satisfies BufferFlushedEmitEvent<TSendsWithoutResponse>)
+        enqueueAction.assign({buffer: []})
+      }),
+      'establish session': assign(({context, event}) => {
+        assertEvent(event, 'handshake.syn')
+        const {channelId, protocol, seq} = event.message.data
+        if (!protocol || typeof seq !== 'number') {
+          return {protocol: undefined}
+        }
+        return {
+          protocol: Math.min(protocol, DELIVERY_PROTOCOL_VERSION),
+          inbox: resetInbox(context.inbox, channelId, seq),
+        }
+      }),
+      'receive message': enqueueActions(({context, enqueue: enqueueAction, event}) => {
+        assertEvent(event, 'message.received')
+        const message = event.message.data
+        const {inbox, delivered} = receive(context.inbox, message.seq!, message)
+        enqueueAction.assign({inbox})
+        for (const deliveredMessage of delivered) {
+          if (deliveredMessage.type !== MSG_RESPONSE) {
+            enqueueAction.emit({type: 'message', message: deliveredMessage})
+          }
+        }
+        enqueueAction.raise({type: 'request', data: {type: MSG_ACK, ack: inbox.next}})
+      }),
+      'process ack': enqueueActions(({context, enqueue: enqueueAction, event}) => {
+        assertEvent(event, 'ack.received')
+        const {outbox, progressed} = acknowledge(context.outbox, event.message.data.ack!)
+        if (!progressed) return
+        const next = transmit(outbox)
+        enqueueAction.assign({outbox: next.outbox, retransmits: 0})
+        enqueueAction.raise({type: 'retransmit.reset'})
+        if (next.transmitted.length) {
+          enqueueAction.raise({
+            type: 'request',
+            data: next.transmitted.map(toRequest<TSends>(true)),
+          })
+        }
       }),
       'create request': assign({
         requests: ({context, event, self, spawn}) => {
@@ -207,15 +405,20 @@ export const createNodeMachine = <
             return spawn('requestMachine', {
               id,
               input: {
+                ack: request.ack,
                 channelId: context.channelId!,
                 data: request.data,
                 domain: context.domain!,
                 expectResponse: request.expectResponse,
                 from: context.name,
+                id: request.id,
+                instanceId: context.protocol ? context.instanceId : undefined,
                 parentRef: self,
+                protocol: request.protocol,
                 resolvable: request.resolvable,
                 responseTimeout: request.options?.responseTimeout,
                 responseTo: request.responseTo,
+                seq: request.seq,
                 signal: request.options?.signal,
                 sources: context.target!,
                 suppressWarnings: request.options?.suppressWarnings,
@@ -267,11 +470,28 @@ export const createNodeMachine = <
           handshakeBuffer: [],
         })
       }),
+      // Aborted fetches are only withdrawn while they were never transmitted,
+      // afterwards the request stops awaiting the response
+      'withdraw message': enqueueActions(({context, enqueue: enqueueAction, event}) => {
+        assertEvent(event, 'fetch.aborted')
+        const {outbox, withdrawn} = withdraw(
+          context.outbox,
+          ({resolvable}) => resolvable === event.resolvable,
+        )
+        if (!withdrawn) return
+        enqueueAction.assign({
+          outbox,
+          buffer: context.buffer.filter(({resolvable}) => resolvable !== event.resolvable),
+        })
+        enqueueAction(() => withdrawn.resolvable?.reject(new Error('Request aborted')))
+      }),
       'remove request': enqueueActions(({context, enqueue, event}) => {
         assertEvent(event, ['request.success', 'request.failed', 'request.aborted'])
         stopChild(event.requestId)
         enqueue.assign({requests: context.requests.filter(({id}) => id !== event.requestId)})
       }),
+      'reset attempts': assign({attempts: 0}),
+      'increment attempts': assign({attempts: ({context}) => context.attempts + 1}),
       'send response': raise(({event}) => {
         assertEvent(event, ['message.received', 'heartbeat.received'])
         return {
@@ -283,31 +503,16 @@ export const createNodeMachine = <
           },
         }
       }),
-      'send handshake syn ack': raise({
-        type: 'request',
-        data: {type: MSG_HANDSHAKE_SYN_ACK},
-      }),
-      'send pending messages': enqueueActions(({enqueue}) => {
-        enqueue.raise(({context}) => ({
-          type: 'request',
-          data: context.buffer.map(({data, resolvable, options}) => ({
-            data: data.data,
-            type: data.type,
-            expectResponse: resolvable ? true : false,
-            resolvable,
-            options,
-          })),
-        }))
-        enqueue.emit(({context}) => {
-          return {
-            type: 'buffer.flushed',
-            messages: context.buffer.map(({data}) => data),
-          } satisfies BufferFlushedEmitEvent<TSendsWithoutResponse>
-        })
-        enqueue.assign({
-          buffer: [],
-        })
-      }),
+      'send handshake syn ack': raise(({context}) => ({
+        type: 'request' as const,
+        data: context.protocol
+          ? {
+              type: MSG_HANDSHAKE_SYN_ACK,
+              protocol: DELIVERY_PROTOCOL_VERSION,
+              seq: unacknowledged(context.outbox),
+            }
+          : {type: MSG_HANDSHAKE_SYN_ACK},
+      })),
       'set connection config': assign({
         channelId: ({event}) => {
           assertEvent(event, 'handshake.syn')
@@ -324,19 +529,42 @@ export const createNodeMachine = <
       }),
     },
     guards: {
-      hasSource: ({context}) => context.target !== null,
+      'hasSource': ({context}) => context.target !== null,
+      'has reliable delivery': ({context}) => !!context.protocol,
+      'has unacknowledged messages': ({context}) => inFlight(context.outbox).length > 0,
+      'is from peer': ({context, event}) => {
+        assertEvent(event, ['message.received', 'ack.received'])
+        return !!context.protocol && event.message.data.channelId === context.channelId
+      },
+      'is response': ({event}) => {
+        assertEvent(event, 'message.received')
+        return event.message.data.type === MSG_RESPONSE
+      },
+      'is sequenced': ({event}) => {
+        assertEvent(event, 'message.received')
+        return typeof event.message.data.seq === 'number'
+      },
+    },
+    delays: {
+      retransmitTimeout: ({context}) => backoff(context.retransmits),
+      retryTimeout: ({context}) => backoff(context.attempts),
     },
   }).createMachine({
-    /** @xstate-layout N4IgpgJg5mDOIC5QDsD2EwGIBOYCOArnAC4B0sBAxpXLANoAMAuoqAA6qwCWxXqyrEAA9EAVgYAWUgEYJDUQA4JAZmUSJC0coDsAGhABPRNIYLSErdOkBOAGzbx227YUBfV-rQYc+IrDIAZgCGXAA2kIwsSCAc3Lz8giIIoiakqgBMDKbp2tYS0srp+kYI0ununuhgpFwQ4ZgQ-NVcyABuqADW1V7NdWAILe2UQfHIkZGCsTx8AtFJ6aKipAzWOtrpC7Z5BUWGiNoK6aS26RLW2tLaqkqqFSA9NX2YALa0QTCkuDRcrRHMk5xpgk5ogJLZSNZIVDoVCFLZiohbIVSLkXLZRHZDgxbHcHrV6rFiBNolNRolEVJbCsdGUzsoyhiEcllOC1DowelVmVrOUPPcqqQABZBZAQWDCjotKANJo1NqdboC4Wi8VBSXIKADeXDUbjf4kwFkkEILbg8RZMHKOzWKzKJkHJa086Xa4qZS4pUisUSqU+QgkYnsQ0zcnJaRLDbpZwKNQSBYspm2MEyC5KTnaDSSd18h7K71q32EwMxYPA0BJFLKY5yZxIrKSURM0RnFHSBTrQqQ9babQejBCr2q9XSiBcWCUfjIMCUIn6oNxEPGtTWFFR0RUy7iGzt+3Ip0XURXVZKPvVCfIKczyB+vyzqLzoGzcuIG0MGTyCztjRtjaJjbHVMNAUTdu1PUhz0vYhryLOcSwXMthBfK0ZGsLQGBZekCi0Jso1IdI23WG04zOE4wIg6coIgBox3Imdi1JRdnxNOxSHNSQkWtW0mTjMxMQ7fDzgcbNKn7WjKJeN4Pi+MAfj+e84MfUMFHbZZwxOHZNDyO09gQOQjmAhZJCM9IMjIycKOvQUwCCbBiAAI2sshpNkiB6NLJ9EIQBQbWOdJlMhYCUjbJkchXGsFmsJQMVsWl3BzKp4GiHoAXgjykgAWmkZZ6xy3LZF2EobCy6xsQWJQ42kE4FjA-EwBSxTjSRUhDgqkzgO2BxdykU4AvXFQ-KjMC8yHKV6qNJi6WOdcypcZsXGxe0JG0XySKjM5lKsMyLwsiAxsYzylDfONznUEqrmi+1ThkHqXDONbULi1wgA */
     id: 'node',
     context: ({input}) => ({
+      attempts: 0,
       buffer: [],
       channelId: null,
       connectTo: input.connectTo,
       domain: input.domain ?? DOMAIN,
       handshakeBuffer: [],
+      inbox: createInbox(),
+      instanceId: `node-${uuid()}`,
       name: input.name,
+      outbox: createOutbox(),
+      protocol: undefined,
       requests: [],
+      retransmits: 0,
       target: undefined,
       targetOrigin: null,
     }),
@@ -361,24 +589,57 @@ export const createNodeMachine = <
       'request.aborted': {
         actions: 'remove request',
       },
+      'fetch.aborted': {
+        actions: 'withdraw message',
+      },
       'handshake.syn': {
-        actions: 'set connection config',
+        actions: ['set connection config', 'establish session'],
         target: '.handshaking',
       },
     },
     initial: 'idle',
     states: {
       idle: {
-        entry: [{type: 'emit status', params: {status: 'idle'}}],
+        entry: ['reset attempts', {type: 'emit status', params: {status: 'idle'}}],
         on: {
-          post: {
-            actions: 'buffer message',
+          post: [
+            {
+              // Announce right away when the first message is buffered
+              guard: ({context}) => !context.outbox.entries.length,
+              actions: ['buffer message', 'reset attempts'],
+              target: '.announcing',
+            },
+            {
+              actions: 'buffer message',
+            },
+          ],
+        },
+        // Controllers handshake again when a node announces itself, which
+        // recovers connections a reloaded node can't otherwise reach. Nodes
+        // keep announcing with backoff until a controller responds.
+        initial: 'announcing',
+        states: {
+          announcing: {
+            entry: 'announce',
+            always: 'waiting',
+          },
+          waiting: {
+            after: {
+              retryTimeout: {
+                actions: 'increment attempts',
+                target: 'announcing',
+              },
+            },
           },
         },
       },
       handshaking: {
         guard: 'hasSource',
-        entry: ['send handshake syn ack', {type: 'emit status', params: {status: 'handshaking'}}],
+        entry: [
+          'reset attempts',
+          'send handshake syn ack',
+          {type: 'emit status', params: {status: 'handshaking'}},
+        ],
         invoke: [
           {
             id: 'listen for handshake ack',
@@ -406,13 +667,7 @@ export const createNodeMachine = <
             id: 'listen for messages',
             src: 'listen',
             input: listenInputFromContext({
-              exclude: [
-                MSG_DISCONNECT,
-                MSG_HANDSHAKE_SYN,
-                MSG_HANDSHAKE_ACK,
-                MSG_HEARTBEAT,
-                MSG_RESPONSE,
-              ],
+              exclude: MESSAGE_EXCLUDES,
             }),
           },
         ],
@@ -423,18 +678,41 @@ export const createNodeMachine = <
           'post': {
             actions: 'buffer message',
           },
-          'message.received': {
-            actions: 'buffer handshake',
-          },
+          'message.received': [
+            {
+              // Sequenced messages from the peer mean it completed the
+              // handshake, even if its ack was lost
+              guard: 'is from peer',
+              actions: 'buffer handshake',
+              target: 'connected',
+            },
+            {
+              actions: 'buffer handshake',
+            },
+          ],
           'disconnect': {
             target: 'idle',
+          },
+        },
+        // Repeat the syn-ack in case it, or the ack replying to it, was lost
+        initial: 'waiting',
+        states: {
+          waiting: {
+            after: {
+              retryTimeout: {
+                guard: 'has reliable delivery',
+                actions: ['increment attempts', 'send handshake syn ack'],
+                target: 'waiting',
+                reenter: true,
+              },
+            },
           },
         },
       },
       connected: {
         entry: [
           'process pending handshakes',
-          'send pending messages',
+          'flush',
           {type: 'emit status', params: {status: 'connected'}},
         ],
         invoke: [
@@ -442,13 +720,15 @@ export const createNodeMachine = <
             id: 'listen for messages',
             src: 'listen',
             input: listenInputFromContext({
-              exclude: [
-                MSG_DISCONNECT,
-                MSG_HANDSHAKE_SYN,
-                MSG_HANDSHAKE_ACK,
-                MSG_HEARTBEAT,
-                MSG_RESPONSE,
-              ],
+              exclude: MESSAGE_EXCLUDES,
+            }),
+          },
+          {
+            id: 'listen for acks',
+            src: 'listen',
+            input: listenInputFromContext({
+              include: MSG_ACK,
+              responseType: 'ack.received',
             }),
           },
           {
@@ -473,17 +753,74 @@ export const createNodeMachine = <
           'request': {
             actions: 'create request',
           },
-          'post': {
-            actions: 'post message',
-          },
+          'post': [
+            {
+              guard: 'has reliable delivery',
+              actions: ['enqueue message', 'transmit'],
+            },
+            {
+              actions: 'post message',
+            },
+          ],
           'disconnect': {
             target: 'idle',
           },
-          'message.received': {
-            actions: ['send response', 'emit received message'],
+          'message.received': [
+            {
+              guard: and(['is sequenced', 'is from peer']),
+              actions: 'receive message',
+            },
+            {
+              // Sequenced messages from other peers are not acknowledged
+              guard: 'is sequenced',
+            },
+            {
+              // Unsequenced responses are handled by the requests awaiting them
+              guard: 'is response',
+            },
+            {
+              actions: ['send response', 'emit received message'],
+            },
+          ],
+          'ack.received': {
+            guard: 'is from peer',
+            actions: 'process ack',
           },
           'heartbeat.received': {
             actions: ['send response', 'emit heartbeat'],
+          },
+        },
+        initial: 'retransmit',
+        states: {
+          retransmit: {
+            initial: 'idle',
+            states: {
+              idle: {
+                always: {
+                  guard: 'has unacknowledged messages',
+                  target: 'armed',
+                },
+              },
+              armed: {
+                always: {
+                  guard: not('has unacknowledged messages'),
+                  target: 'idle',
+                },
+                on: {
+                  'retransmit.reset': {
+                    target: 'armed',
+                    reenter: true,
+                  },
+                },
+                after: {
+                  retransmitTimeout: {
+                    actions: 'retransmit',
+                    target: 'armed',
+                    reenter: true,
+                  },
+                },
+              },
+            },
           },
         },
       },
@@ -587,14 +924,28 @@ export const createNode = <TSends extends Message, TReceives extends Message>(
     const {responseTimeout = FETCH_TIMEOUT_DEFAULT, signal, suppressWarnings} = options || {}
 
     const resolvable = createPromiseWithResolvers<TSends['response']>()
+    if (signal?.aborted) {
+      resolvable.reject(new Error('Request aborted'))
+    } else if (signal) {
+      const onAbort = () => {
+        if (actor.getSnapshot().status === 'active') {
+          actor.send({type: 'fetch.aborted', resolvable})
+        }
+      }
+      const cleanup = () => signal.removeEventListener('abort', onAbort)
+      signal.addEventListener('abort', onAbort, {once: true})
+      resolvable.promise.then(cleanup, cleanup)
+    }
     const _data = {type, data} as WithoutResponse<TMessage>
 
-    actor.send({
-      type: 'post',
-      data: _data,
-      resolvable,
-      options: {responseTimeout, signal, suppressWarnings},
-    })
+    if (!signal?.aborted) {
+      actor.send({
+        type: 'post',
+        data: _data,
+        resolvable,
+        options: {responseTimeout, signal, suppressWarnings},
+      })
+    }
     return resolvable.promise as never
   }
 

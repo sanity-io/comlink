@@ -6,6 +6,7 @@ import {
   emit,
   enqueueActions,
   fromCallback,
+  not,
   raise,
   setup,
   stopChild,
@@ -15,21 +16,42 @@ import {
 
 import {createListenLogic, listenInputFromContext} from './common'
 import {
+  DELIVERY_PROTOCOL_VERSION,
   DOMAIN,
   HANDSHAKE_INTERVAL,
+  INTERNAL_MSG_TYPES,
+  MSG_ACK,
   MSG_DISCONNECT,
   MSG_HANDSHAKE_ACK,
   MSG_HANDSHAKE_SYN,
   MSG_HANDSHAKE_SYN_ACK,
   MSG_HEARTBEAT,
   MSG_RESPONSE,
+  RETRANSMIT_ATTEMPTS,
 } from './constants'
+import {
+  acknowledge,
+  append,
+  backoff,
+  createInbox,
+  createOutbox,
+  drain,
+  inFlight,
+  receive,
+  resetInbox,
+  transmit,
+  unacknowledged,
+  type Inbox,
+  type Outbox,
+  type Sequenced,
+} from './delivery'
 import {createRequestMachine, type RequestActorRef} from './request'
 import type {
   BufferAddedEmitEvent,
   BufferFlushedEmitEvent,
   Message,
   MessageEmitEvent,
+  OutgoingMessage,
   ProtocolMessage,
   RequestData,
   Status,
@@ -106,6 +128,11 @@ const sendBackAtInterval = fromCallback<
   }
 })
 
+const toRequest = <TSends extends Message>({
+  seq,
+  message,
+}: Sequenced<OutgoingMessage>): RequestData<TSends> => ({...message, seq})
+
 /**
  * @public
  */
@@ -117,7 +144,9 @@ export const createConnectionMachine = <
   const connectionMachine = setup({
     types: {} as {
       children: {
+        'listen for acks': 'listen'
         'listen for handshake': 'listen'
+        'listen for heartbeat': 'listen'
         'listen for messages': 'listen'
         'send heartbeat': 'sendBackAtInterval'
         'send syn': 'sendBackAtInterval'
@@ -129,8 +158,13 @@ export const createConnectionMachine = <
         domain: string
         heartbeat: boolean
         id: string
+        inbox: Inbox<ProtocolMessage<TReceives>>
         name: string
+        outbox: Outbox<OutgoingMessage>
+        /** Reliable delivery protocol version negotiated with the current peer */
+        protocol: number | undefined
         requests: Array<RequestActorRef<TSends>>
+        retransmits: number
         target: MessageEventSource | undefined
         targetOrigin: string
       }
@@ -142,7 +176,11 @@ export const createConnectionMachine = <
       events:
         | {type: 'connect'}
         | {type: 'disconnect'}
+        | {type: 'heartbeat'}
         | {type: 'message.received'; message: MessageEvent<ProtocolMessage<TReceives>>}
+        | {type: 'ack.received'; message: MessageEvent<ProtocolMessage>}
+        | {type: 'heartbeat.received'; message: MessageEvent<ProtocolMessage>}
+        | {type: 'syn-ack.received'; message: MessageEvent<ProtocolMessage>}
         | {type: 'post'; data: TSendsWithoutResponse}
         | {type: 'response'; respondTo: string; data: Pick<TSends, 'response'>}
         | {type: 'request.aborted'; requestId: string}
@@ -154,6 +192,7 @@ export const createConnectionMachine = <
             responseTo: string | undefined
           }
         | {type: 'request'; data: RequestData<TSends> | RequestData<TSends>[]}
+        | {type: 'retransmit.reset'}
         | {type: 'syn'}
         | {type: 'target.set'; target: MessageEventSource}
       input: ConnectionInput
@@ -164,20 +203,103 @@ export const createConnectionMachine = <
       sendBackAtInterval,
     },
     actions: {
-      'buffer message': enqueueActions(({enqueue}) => {
-        enqueue.assign({
-          buffer: ({event, context}) => {
-            assertEvent(event, 'post')
-            return [...context.buffer, event.data]
-          },
+      'buffer message': enqueueActions(({enqueue: enqueueAction, event}) => {
+        assertEvent(event, 'post')
+        enqueueAction.assign({
+          buffer: ({context}) => [...context.buffer, event.data],
+          outbox: ({context}) => append(context.outbox, {...event.data, id: `msg-${uuid()}`}),
         })
-        enqueue.emit(({event}) => {
+        enqueueAction.emit({
+          type: 'buffer.added',
+          message: event.data,
+        } satisfies BufferAddedEmitEvent<TSendsWithoutResponse>)
+      }),
+      'enqueue message': assign({
+        outbox: ({context, event}) => {
           assertEvent(event, 'post')
-          return {
-            type: 'buffer.added',
-            message: event.data,
-          } satisfies BufferAddedEmitEvent<TSendsWithoutResponse>
+          return append(context.outbox, {...event.data, id: `msg-${uuid()}`})
+        },
+      }),
+      'enqueue response': assign({
+        outbox: ({context, event}) => {
+          assertEvent(event, 'response')
+          return append(context.outbox, {
+            id: `msg-${uuid()}`,
+            type: MSG_RESPONSE,
+            data: event.data,
+            responseTo: event.respondTo,
+          })
+        },
+      }),
+      'transmit': enqueueActions(({context, enqueue: enqueueAction}) => {
+        const {outbox, transmitted} = transmit(context.outbox)
+        if (!transmitted.length) return
+        enqueueAction.assign({outbox})
+        enqueueAction.raise({type: 'request', data: transmitted.map(toRequest<TSends>)})
+      }),
+      'retransmit': enqueueActions(({context, enqueue: enqueueAction}) => {
+        enqueueAction.assign({retransmits: context.retransmits + 1})
+        enqueueAction.raise({
+          type: 'request',
+          data: inFlight(context.outbox).map(toRequest<TSends>),
         })
+      }),
+      'flush': enqueueActions(({context, enqueue: enqueueAction}) => {
+        if (context.protocol) {
+          // The peer may be a new instance, so everything unacknowledged is resent
+          const {outbox, transmitted} = transmit(context.outbox)
+          enqueueAction.assign({outbox, retransmits: 0})
+          enqueueAction.raise({
+            type: 'request',
+            data: [...inFlight(context.outbox), ...transmitted].map(toRequest<TSends>),
+          })
+        } else {
+          const {outbox, drained} = drain(context.outbox)
+          enqueueAction.assign({outbox, retransmits: 0})
+          enqueueAction.raise({
+            type: 'request',
+            data: drained.map(({message}) => message),
+          })
+        }
+        enqueueAction.emit({
+          type: 'buffer.flushed',
+          messages: context.buffer,
+        } satisfies BufferFlushedEmitEvent<TSendsWithoutResponse>)
+        enqueueAction.assign({buffer: []})
+      }),
+      'establish session': assign(({context, event}) => {
+        assertEvent(event, 'message.received')
+        const {instanceId, protocol, seq} = event.message.data
+        if (!protocol || instanceId === undefined || typeof seq !== 'number') {
+          return {protocol: undefined}
+        }
+        return {
+          protocol: Math.min(protocol, DELIVERY_PROTOCOL_VERSION),
+          inbox: resetInbox(context.inbox, instanceId, seq),
+        }
+      }),
+      'receive message': enqueueActions(({context, enqueue: enqueueAction, event}) => {
+        assertEvent(event, 'message.received')
+        const message = event.message.data
+        const {inbox, delivered} = receive(context.inbox, message.seq!, message)
+        enqueueAction.assign({inbox})
+        for (const deliveredMessage of delivered) {
+          if (deliveredMessage.type !== MSG_RESPONSE) {
+            enqueueAction.emit({type: 'message', message: deliveredMessage})
+          }
+        }
+        enqueueAction.raise({type: 'request', data: {type: MSG_ACK, ack: inbox.next}})
+      }),
+      'process ack': enqueueActions(({context, enqueue: enqueueAction, event}) => {
+        assertEvent(event, 'ack.received')
+        const {outbox, progressed} = acknowledge(context.outbox, event.message.data.ack!)
+        if (!progressed) return
+        const next = transmit(outbox)
+        enqueueAction.assign({outbox: next.outbox, retransmits: 0})
+        enqueueAction.raise({type: 'retransmit.reset'})
+        if (next.transmitted.length) {
+          enqueueAction.raise({type: 'request', data: next.transmitted.map(toRequest<TSends>)})
+        }
       }),
       'create request': assign({
         requests: ({context, event, self, spawn}) => {
@@ -188,13 +310,17 @@ export const createConnectionMachine = <
             return spawn('requestMachine', {
               id,
               input: {
+                ack: request.ack,
                 channelId: context.channelId,
                 data: request.data,
                 domain: context.domain,
                 expectResponse: request.expectResponse,
                 from: context.name,
+                id: request.id,
                 parentRef: self,
+                protocol: request.protocol,
                 responseTo: request.responseTo,
+                seq: request.seq,
                 sources: context.target!,
                 targetOrigin: context.targetOrigin,
                 to: context.connectTo,
@@ -247,7 +373,10 @@ export const createConnectionMachine = <
           },
         }
       }),
-
+      'send heartbeat': raise({
+        type: 'request',
+        data: {type: MSG_HEARTBEAT, expectResponse: true},
+      }),
       'send handshake ack': raise({
         type: 'request',
         data: {type: MSG_HANDSHAKE_ACK},
@@ -258,25 +387,14 @@ export const createConnectionMachine = <
           data: {type: MSG_DISCONNECT},
         }
       }),
-      'send handshake syn': raise({
-        type: 'request',
-        data: {type: MSG_HANDSHAKE_SYN},
-      }),
-      'send pending messages': enqueueActions(({enqueue}) => {
-        enqueue.raise(({context}) => ({
-          type: 'request',
-          data: context.buffer.map(({data, type}) => ({data, type})),
-        }))
-        enqueue.emit(({context}) => {
-          return {
-            type: 'buffer.flushed',
-            messages: context.buffer,
-          } satisfies BufferFlushedEmitEvent<TSendsWithoutResponse>
-        })
-        enqueue.assign({
-          buffer: [],
-        })
-      }),
+      'send handshake syn': raise(({context}) => ({
+        type: 'request' as const,
+        data: {
+          type: MSG_HANDSHAKE_SYN,
+          protocol: DELIVERY_PROTOCOL_VERSION,
+          seq: unacknowledged(context.outbox),
+        },
+      })),
       'set target': assign({
         target: ({event}) => {
           assertEvent(event, 'target.set')
@@ -285,11 +403,43 @@ export const createConnectionMachine = <
       }),
     },
     guards: {
+      'has reliable delivery': ({context}) => !!context.protocol,
       'has target': ({context}) => !!context.target,
+      'has unacknowledged messages': ({context}) => inFlight(context.outbox).length > 0,
+      'is announcement': ({event}) => {
+        assertEvent(event, 'heartbeat.received')
+        return event.message.data.instanceId !== undefined
+      },
+      'is from peer': ({context, event}) => {
+        assertEvent(event, ['message.received', 'ack.received'])
+        const {channelId, instanceId} = event.message.data
+        return (
+          !!context.protocol &&
+          channelId === context.channelId &&
+          instanceId !== undefined &&
+          instanceId === context.inbox.peer
+        )
+      },
+      'is from another peer instance': ({context, event}) => {
+        assertEvent(event, ['message.received', 'ack.received', 'syn-ack.received'])
+        const {channelId, instanceId} = event.message.data
+        return (
+          channelId === context.channelId &&
+          instanceId !== undefined &&
+          (!context.protocol || instanceId !== context.inbox.peer)
+        )
+      },
+      'is sequenced': ({event}) => {
+        assertEvent(event, 'message.received')
+        return typeof event.message.data.seq === 'number'
+      },
+      'should handshake again': ({context}) => context.retransmits >= RETRANSMIT_ATTEMPTS,
       'should send heartbeats': ({context}) => context.heartbeat,
     },
+    delays: {
+      retransmitTimeout: ({context}) => backoff(context.retransmits),
+    },
   }).createMachine({
-    /** @xstate-layout N4IgpgJg5mDOIC5QGMAWBDAdpsAbAxAC7oBOMhAdLGIQNoAMAuoqAA4D2sAloV+5ixAAPRAHZRAJgoAWABz0ArHICMy2QGZZCgJwAaEAE9EE+tIrb6ANgkLl46fTuj1AXxf60WHARJgAjgCucJSwAcjIcLAMzEggHNy8-IIiCKLS2hQS6qb2yurisrL6RgjK9LIyCuqq0g7WstZuHhjYePi+gcEUAGboXLiQ0YLxPHwCsSmiCgoykpayDtqS6trqxYjKEk0gnq24FFwQA-jI-DjIdEzDnKNJExuOZpZ12eq29OrSCuupypYUojUaTKCnm5Wk2123gORzA+HilxibBuiXGoBSGnUAIU4gU9FWamUtR+lmUM1EllBEkslMUEnpkJa0JaEFgGAA1lxMFB8LADJghrERqjkhtshk3mTtNo5OpqpYfqCKhTptoqpY1WUtu4dky8BQWWz0Jzue1-EFYIjrgkxqLSupqRRPpoPqJtLI0hIioZENJJE7NnJ8ZYHVk1YyvPrDRyuTyEYLkTa7uixVlMh81KGFhS1j6EPkZlpVjTphr8mkI3sDVhWTHTQBbSLoGAUXwRLgAN0GVyFKNt91KimUFEKXvKC2s9R+6X+jipnzJeSqEJ1UKjNaNJp5EC4sFOrQuCbifeTwg2cgoym0RPxDtqkj0eaB9Ao8zSolMEivZVcq71+33c5CEgeFOCtXskzRM8EDxKRpmkSw3QJbQsmpH5tHmV8JHSbJpDsakV2aSMALOMALhAjoLXAxNbiglI-SxWw1Vw0QNDw0Qfg9KQ7EJSxHHxApK2hQCyOAiAzVgDhMGoI9hX7FMEHSF8cWkelpHURCbBsb481xAEgT9BQJCmWQsiE-URPI8TG1gWBmzAVsyLATtuyRY9ILtWoKmlL82Kqd0tAVJ91LMHFZDKIkVlkNVZHMkiDzE-Adz3UjDx7GiRQHCKnheD53k+HSSkDDIwpBVTqQwuKKEssSDTAUhCAAI3qyg0DIrd8Fkk86MQUMnVM+RynoegTDJH48hGp0vR-FDRqqKqasgOqGua9AQjATAd1NSiul6fpXOtWi7Wy19cslD4vnG7IX3oVjVDUVYEJQqrksW8SdstLqPKy0wKgG1RhtMWogqKhoMjkWp6XxUyFBe3c3tAz70vco6fq+V8PTkGUFzdQqNnELEM2yClrwwzQ4ZShKQJqr7UYU98AS0W9pT4z5pHG0yXwMkNNTyGk3B1TB2AgOBBDXXBDsyhSFG9EovQqN5i1JeRcKqw4Bkl+ToMx8x0j+EaqQ9XMSkBURMgMkEwQWKro2NWNNdPFJAzN0lJGM4slDxhBEJfXyplBd03wW1KxIdnrBxBh4JAyW75C8rJpmDqmIGWkgmpasPjqUcaHooMLHA0uU1UkJOgKW1B6rT1bWor5At0zgcTAkK7hrz1irB0D8cW0UvRPLyv07WqgNq2qAG+l9SnXUz0UOXD5xuMs3Y4+DVJBX7UiKrV6Q8gcfoJO54rFefLLqfJYX1WKYNLxL4NO1NwgA */
     id: 'connection',
     context: ({input}) => ({
       id: input.id || `${input.name}-${uuid()}`,
@@ -298,8 +448,12 @@ export const createConnectionMachine = <
       connectTo: input.connectTo,
       domain: input.domain ?? DOMAIN,
       heartbeat: input.heartbeat ?? false,
+      inbox: createInbox(),
       name: input.name,
+      outbox: createOutbox(),
+      protocol: undefined,
       requests: [],
+      retransmits: 0,
       target: input.target,
       targetOrigin: input.targetOrigin,
     }),
@@ -325,6 +479,9 @@ export const createConnectionMachine = <
           },
           post: {
             actions: 'buffer message',
+          },
+          response: {
+            actions: 'enqueue response',
           },
         },
       },
@@ -357,9 +514,21 @@ export const createConnectionMachine = <
             //   actions: 'ack',
             // },
           },
+          {
+            id: 'listen for heartbeat',
+            src: 'listen',
+            input: listenInputFromContext({
+              include: MSG_HEARTBEAT,
+              responseType: 'heartbeat.received',
+            }),
+          },
         ],
         on: {
           'syn': {
+            actions: 'send handshake syn',
+          },
+          'heartbeat.received': {
+            guard: 'is announcement',
             actions: 'send handshake syn',
           },
           'request': {
@@ -368,8 +537,12 @@ export const createConnectionMachine = <
           'post': {
             actions: 'buffer message',
           },
+          'response': {
+            actions: 'enqueue response',
+          },
           'message.received': {
             target: 'connected',
+            actions: 'establish session',
           },
           'disconnect': {
             target: 'disconnected',
@@ -378,32 +551,106 @@ export const createConnectionMachine = <
         exit: 'send handshake ack',
       },
       connected: {
-        entry: ['send pending messages', {type: 'emit status', params: {status: 'connected'}}],
-        invoke: {
-          id: 'listen for messages',
-          src: 'listen',
-          input: listenInputFromContext({
-            exclude: [MSG_RESPONSE, MSG_HEARTBEAT],
-          }),
-        },
-        on: {
-          'post': {
-            actions: 'post message',
+        type: 'parallel',
+        entry: ['flush', {type: 'emit status', params: {status: 'connected'}}],
+        invoke: [
+          {
+            id: 'listen for messages',
+            src: 'listen',
+            input: listenInputFromContext({
+              exclude: INTERNAL_MSG_TYPES,
+            }),
           },
+          {
+            id: 'listen for acks',
+            src: 'listen',
+            input: listenInputFromContext({
+              include: MSG_ACK,
+              responseType: 'ack.received',
+            }),
+          },
+          {
+            id: 'listen for heartbeat',
+            src: 'listen',
+            input: listenInputFromContext({
+              include: MSG_HEARTBEAT,
+              responseType: 'heartbeat.received',
+            }),
+          },
+          {
+            id: 'listen for handshake',
+            src: 'listen',
+            input: listenInputFromContext({
+              include: MSG_HANDSHAKE_SYN_ACK,
+              responseType: 'syn-ack.received',
+            }),
+          },
+        ],
+        on: {
+          'post': [
+            {
+              guard: 'has reliable delivery',
+              actions: ['enqueue message', 'transmit'],
+            },
+            {
+              actions: 'post message',
+            },
+          ],
           'request': {
             actions: 'create request',
           },
-          'response': {
-            actions: 'respond',
+          'response': [
+            {
+              guard: 'has reliable delivery',
+              actions: ['enqueue response', 'transmit'],
+            },
+            {
+              actions: 'respond',
+            },
+          ],
+          'message.received': [
+            {
+              guard: not('is sequenced'),
+              actions: 'emit received message',
+            },
+            {
+              guard: 'is from peer',
+              actions: 'receive message',
+            },
+            {
+              guard: 'is from another peer instance',
+              target: '#handshaking',
+            },
+          ],
+          'ack.received': [
+            {
+              guard: 'is from peer',
+              actions: 'process ack',
+            },
+            {
+              guard: 'is from another peer instance',
+              target: '#handshaking',
+            },
+          ],
+          // Nodes announce themselves when they start, or lose their connection
+          'heartbeat.received': {
+            guard: 'is announcement',
+            target: '#handshaking',
           },
-          'message.received': {
-            actions: 'emit received message',
-          },
+          // A peer that missed the handshake ack repeats its syn-ack
+          'syn-ack.received': [
+            {
+              guard: 'is from another peer instance',
+              target: '#handshaking',
+            },
+            {
+              actions: 'send handshake ack',
+            },
+          ],
           'disconnect': {
             target: 'disconnected',
           },
         },
-        initial: 'heartbeat',
         states: {
           heartbeat: {
             initial: 'checking',
@@ -416,7 +663,11 @@ export const createConnectionMachine = <
               },
               sending: {
                 on: {
+                  'heartbeat': {
+                    actions: 'send heartbeat',
+                  },
                   'request.failed': {
+                    actions: 'remove request',
                     target: '#handshaking',
                   },
                 },
@@ -424,10 +675,46 @@ export const createConnectionMachine = <
                   id: 'send heartbeat',
                   src: 'sendBackAtInterval',
                   input: () => ({
-                    event: {type: 'post', data: {type: MSG_HEARTBEAT, data: undefined}},
+                    event: {type: 'heartbeat'},
                     interval: 2000,
                     immediate: false,
                   }),
+                },
+              },
+            },
+          },
+          retransmit: {
+            initial: 'idle',
+            states: {
+              idle: {
+                always: {
+                  guard: 'has unacknowledged messages',
+                  target: 'armed',
+                },
+              },
+              armed: {
+                always: {
+                  guard: not('has unacknowledged messages'),
+                  target: 'idle',
+                },
+                on: {
+                  'retransmit.reset': {
+                    target: 'armed',
+                    reenter: true,
+                  },
+                },
+                after: {
+                  retransmitTimeout: [
+                    {
+                      guard: 'should handshake again',
+                      target: '#handshaking',
+                    },
+                    {
+                      actions: 'retransmit',
+                      target: 'armed',
+                      reenter: true,
+                    },
+                  ],
                 },
               },
             },
@@ -443,6 +730,9 @@ export const createConnectionMachine = <
           },
           post: {
             actions: 'buffer message',
+          },
+          response: {
+            actions: 'enqueue response',
           },
           connect: {
             target: 'handshaking',

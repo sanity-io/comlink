@@ -183,3 +183,13 @@ Node and Channel connections can be in the following states:
 - `handshaking`: Establishing connection
 - `connected`: Active connection
 - `disconnected`: Connection terminated (Connections only)
+
+## Delivery Guarantees
+
+Messages sent with `post` and `fetch`, and responses to them, are delivered exactly once to every instance of the receiving Node or Channel, in the order they were sent. Senders retain messages until the receiver acknowledges them, and retransmit them with exponential backoff. Messages sent before the handshake, while an iframe reloads, or while messages are lost in transit are delivered once the connection recovers. If a Node reloads before acknowledging a message, the message is delivered to the reloaded Node.
+
+The `responseTimeout` and `signal` options of `fetch` limit how long the Node waits for a response, not delivery. A fetch aborted before it is sent, for example while the Node is still waiting for the handshake, is never sent.
+
+Connections recover from reloads without heartbeats: Nodes announce themselves to their parent or opener window until a Channel handshakes with them, and Channels whose messages are no longer acknowledged handshake again.
+
+Peers running versions of `@sanity/comlink` without these guarantees are sent messages the same way as before.

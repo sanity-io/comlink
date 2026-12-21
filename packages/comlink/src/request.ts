@@ -10,7 +10,14 @@ import {
 } from 'xstate'
 
 import {MSG_RESPONSE, RESPONSE_TIMEOUT_DEFAULT} from './constants'
-import type {Message, MessageData, MessageType, ProtocolMessage, ResponseMessage} from './types'
+import type {
+  DeliveryMetadata,
+  Message,
+  MessageData,
+  MessageType,
+  ProtocolMessage,
+  ResponseMessage,
+} from './types'
 
 const throwOnEvent =
   <T>(message?: string) =>
@@ -25,7 +32,7 @@ const throwOnEvent =
 /**
  * @public
  */
-export interface RequestMachineContext<TSends extends Message> {
+export interface RequestMachineContext<TSends extends Message> extends DeliveryMetadata {
   channelId: string
   data: MessageData | undefined
   domain: string
@@ -73,12 +80,13 @@ export const createRequestMachine = <TSends extends Message>() => {
             response: MessageData | null
             responseTo: string | undefined
           }
-      input: {
+      input: DeliveryMetadata & {
         channelId: string
         data?: TSends['data']
         domain: string
         expectResponse?: boolean
         from: string
+        id?: string
         parentRef: AnyActorRef
         resolvable?: PromiseWithResolvers<TSends['response']>
         responseTimeout?: number
@@ -186,7 +194,11 @@ export const createRequestMachine = <TSends extends Message>() => {
         domain: input.domain,
         expectResponse: input.expectResponse ?? false,
         from: input.from,
-        id: `msg-${uuid()}`,
+        id: input.id ?? `msg-${uuid()}`,
+        ack: input.ack,
+        instanceId: input.instanceId,
+        protocol: input.protocol,
+        seq: input.seq,
         parentRef: input.parentRef,
         resolvable: input.resolvable,
         response: null,
@@ -218,8 +230,27 @@ export const createRequestMachine = <TSends extends Message>() => {
         entry: {
           type: 'send message',
           params: ({context}) => {
-            const {channelId, data, domain, from, id, responseTo, to, type} = context
-            const message = {
+            const {
+              ack,
+              channelId,
+              data,
+              domain,
+              from,
+              id,
+              instanceId,
+              protocol,
+              responseTo,
+              seq,
+              to,
+              type,
+            } = context
+            // Messages to peers without reliable delivery stay unchanged on the wire
+            const metadata: DeliveryMetadata = Object.fromEntries(
+              Object.entries({ack, instanceId, protocol, seq}).filter(
+                ([, value]) => value !== undefined,
+              ),
+            )
+            const message: ProtocolMessage = {
               channelId,
               data,
               domain,
@@ -228,6 +259,7 @@ export const createRequestMachine = <TSends extends Message>() => {
               to,
               type,
               responseTo,
+              ...metadata,
             }
             return {message}
           },

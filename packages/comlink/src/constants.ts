@@ -16,6 +16,37 @@ export const HEARTBEAT_INTERVAL = 1000
 export const HANDSHAKE_INTERVAL = 500
 
 /**
+ * Version of the reliable delivery protocol, advertised during the handshake.
+ * Peers that don't advertise it are sent messages without acknowledgements.
+ * @internal
+ */
+export const DELIVERY_PROTOCOL_VERSION = 1
+
+/**
+ * Maximum number of unacknowledged messages in flight, and of out of order
+ * messages buffered by a receiver.
+ * @internal
+ */
+export const DELIVERY_WINDOW = 128
+
+/**
+ * Time to wait for an acknowledgement before retransmitting, doubled on every
+ * consecutive attempt.
+ * @internal
+ */
+export const RETRANSMIT_TIMEOUT = 1_000
+
+/** @internal */
+export const RETRANSMIT_TIMEOUT_MAX = 8_000
+
+/**
+ * Consecutive retransmissions without an acknowledgement after which a
+ * connection assumes its peer was replaced, and handshakes again.
+ * @internal
+ */
+export const RETRANSMIT_ATTEMPTS = 3
+
+/**
  * @public
  */
 export const MSG_RESPONSE = 'comlink/response'
@@ -24,6 +55,9 @@ export const MSG_RESPONSE = 'comlink/response'
  * @public
  */
 export const MSG_HEARTBEAT = 'comlink/heartbeat'
+
+/** @internal */
+export const MSG_ACK = 'comlink/ack'
 
 /** @internal */
 export const MSG_DISCONNECT = 'comlink/disconnect'
@@ -46,6 +80,7 @@ export const HANDSHAKE_MSG_TYPES = [
 
 /** @internal */
 export const INTERNAL_MSG_TYPES = [
+  MSG_ACK,
   MSG_RESPONSE,
   MSG_DISCONNECT,
   MSG_HEARTBEAT,
