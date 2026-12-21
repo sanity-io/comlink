@@ -58,6 +58,7 @@ import type {
   StatusEmitEvent,
   WithoutResponse,
 } from './types'
+import {assertCloneable} from './util'
 
 /**
  * @public
@@ -789,6 +790,11 @@ export const createConnection = <TSends extends Message, TReceives extends Messa
       messagesToReplay.forEach(async ({data, id}) => {
         const response = await handler(data)
         if (response) {
+          try {
+            assertCloneable(response)
+          } catch {
+            return
+          }
           actor.send({
             type: 'response',
             respondTo: id,
@@ -835,6 +841,7 @@ export const createConnection = <TSends extends Message, TReceives extends Messa
     data?: TMessage['data'],
   ) => {
     const _data = {type, data} as WithoutResponse<TMessage>
+    assertCloneable(_data)
     actor.send({type: 'post', data: _data})
   }
 
@@ -846,6 +853,11 @@ export const createConnection = <TSends extends Message, TReceives extends Messa
       handlers.forEach(async (handler) => {
         const response = await handler(message.data)
         if (response) {
+          try {
+            assertCloneable(response)
+          } catch {
+            return
+          }
           actor.send({type: 'response', respondTo: message.id, data: response})
         }
       })

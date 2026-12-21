@@ -141,7 +141,11 @@ export const createRequestMachine = <TSends extends Message>() => {
         const {message} = params
 
         sources.forEach((source) => {
-          source.postMessage(message, {targetOrigin})
+          try {
+            source.postMessage(message, {targetOrigin})
+          } catch {
+            // Keep the actor alive so a later cloneable message can still be sent.
+          }
         })
       },
       'on success': sendTo(

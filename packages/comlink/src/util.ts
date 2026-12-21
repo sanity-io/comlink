@@ -1,3 +1,8 @@
+/** Throws if `value` cannot be sent with `postMessage`. */
+export function assertCloneable(value: unknown): void {
+  structuredClone(value)
+}
+
 // Returns Promise.withResolvers or polyfill if unavailable
 export function createPromiseWithResolvers<T = unknown>(): {
   promise: Promise<T>
