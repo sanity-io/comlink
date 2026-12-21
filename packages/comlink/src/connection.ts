@@ -15,19 +15,39 @@ import {
 
 import {createListenLogic, listenInputFromContext} from './common'
 import {
+  DELIVERY_MAX_RETRANSMITS,
+  DELIVERY_PROTOCOL_VERSION,
+  DELIVERY_RETRY_INTERVAL,
   DOMAIN,
   HANDSHAKE_INTERVAL,
+  MAX_PENDING_MESSAGES,
+  MAX_UNHANDLED_MESSAGES,
+  MSG_DELIVERY_ACK,
+  MSG_DELIVERY_SKIP,
   MSG_DISCONNECT,
   MSG_HANDSHAKE_ACK,
   MSG_HANDSHAKE_SYN,
   MSG_HANDSHAKE_SYN_ACK,
   MSG_HEARTBEAT,
   MSG_RESPONSE,
+  SESSION_PROBE_INTERVAL,
 } from './constants'
+import {
+  classifyIncoming,
+  createInboxState,
+  firstPendingSeq,
+  resetInboxForSession,
+  type InboxState,
+  type PendingDelivery,
+} from './reliable'
 import {createRequestMachine, type RequestActorRef} from './request'
 import type {
   BufferAddedEmitEvent,
   BufferFlushedEmitEvent,
+  DeliveryAckMessage,
+  DeliveryDroppedEmitEvent,
+  DeliveryOptions,
+  HandshakeData,
   Message,
   MessageEmitEvent,
   ProtocolMessage,
@@ -79,6 +99,7 @@ export type Connection<TSends extends Message = Message, TReceives extends Messa
  */
 export interface ConnectionInput {
   connectTo: string
+  delivery?: DeliveryOptions
   domain?: string
   heartbeat?: boolean
   name: string
@@ -114,34 +135,87 @@ export const createConnectionMachine = <
   TReceives extends Message, // Receives
   TSendsWithoutResponse extends WithoutResponse<TSends> = WithoutResponse<TSends>,
 >() => {
+  const createPending = (
+    context: {nextSeq: number},
+    data: TSendsWithoutResponse,
+  ): PendingDelivery => ({
+    attempts: 0,
+    data: data.data,
+    delivered: false,
+    id: `msg-${uuid()}`,
+    seq: context.nextSeq,
+    type: data.type,
+  })
+
+  const pendingToRequest = (senderId: string, entry: PendingDelivery): RequestData<TSends> =>
+    ({
+      data: entry.data,
+      expectResponse: false,
+      messageId: entry.id,
+      senderId,
+      seq: entry.seq,
+      type: entry.type,
+    }) as RequestData<TSends>
+
+  const handshakeData = (context: {
+    buffer: Array<PendingDelivery>
+    handshakeNonce: string
+    inbox: InboxState
+    nextSeq: number
+    senderId: string
+  }): HandshakeData => ({
+    ackSeq: context.inbox.expectedSeq === null ? undefined : context.inbox.expectedSeq - 1,
+    handshakeId: context.handshakeNonce,
+    protocolVersion: DELIVERY_PROTOCOL_VERSION,
+    senderId: context.senderId,
+    startSeq: firstPendingSeq(context.buffer, context.nextSeq),
+  })
+
   const connectionMachine = setup({
     types: {} as {
       children: {
+        'listen for delivery acks': 'listen'
         'listen for handshake': 'listen'
         'listen for messages': 'listen'
+        'listen for syn ack': 'listen'
+        'send delivery retry': 'sendBackAtInterval'
         'send heartbeat': 'sendBackAtInterval'
+        'send session probe': 'sendBackAtInterval'
         'send syn': 'sendBackAtInterval'
       }
       context: {
-        buffer: Array<TSendsWithoutResponse>
+        buffer: Array<PendingDelivery>
         channelId: string
         connectTo: string
         domain: string
+        handshakeNonce: string
         heartbeat: boolean
         id: string
+        inbox: InboxState
+        maxPendingMessages: number
+        maxRetransmits: number
         name: string
+        nextSeq: number
+        peerReliable: boolean
         requests: Array<RequestActorRef<TSends>>
+        retryIntervalMs: number
+        senderId: string
         target: MessageEventSource | undefined
         targetOrigin: string
       }
       emitted:
         | BufferAddedEmitEvent<TSendsWithoutResponse>
         | BufferFlushedEmitEvent<TSendsWithoutResponse>
+        | DeliveryDroppedEmitEvent<TSendsWithoutResponse>
         | MessageEmitEvent<TReceives>
         | StatusEmitEvent
       events:
         | {type: 'connect'}
+        | {type: 'delivery.ack'; message: MessageEvent<ProtocolMessage<DeliveryAckMessage>>}
+        | {type: 'delivery.retry'}
         | {type: 'disconnect'}
+        | {type: 'handshake.synack'; message: MessageEvent<ProtocolMessage<TReceives>>}
+        | {type: 'session.probe'}
         | {type: 'message.received'; message: MessageEvent<ProtocolMessage<TReceives>>}
         | {type: 'post'; data: TSendsWithoutResponse}
         | {type: 'response'; respondTo: string; data: Pick<TSends, 'response'>}
@@ -164,20 +238,28 @@ export const createConnectionMachine = <
       sendBackAtInterval,
     },
     actions: {
-      'buffer message': enqueueActions(({enqueue}) => {
-        enqueue.assign({
-          buffer: ({event, context}) => {
-            assertEvent(event, 'post')
-            return [...context.buffer, event.data]
-          },
-        })
-        enqueue.emit(({event}) => {
-          assertEvent(event, 'post')
-          return {
-            type: 'buffer.added',
+      'buffer message': enqueueActions(({context, enqueue, event}) => {
+        assertEvent(event, 'post')
+        if (context.buffer.length >= context.maxPendingMessages) {
+          console.warn(
+            `[@sanity/comlink] Dropping message '${event.data.type}' on client '${context.name}': pending message limit reached.`,
+          )
+          enqueue.emit({
+            type: 'delivery.dropped',
             message: event.data,
-          } satisfies BufferAddedEmitEvent<TSendsWithoutResponse>
+            reason: 'pending-limit',
+          } satisfies DeliveryDroppedEmitEvent<TSendsWithoutResponse>)
+          return
+        }
+        const entry = createPending(context, event.data)
+        enqueue.assign({
+          buffer: [...context.buffer, entry],
+          nextSeq: context.nextSeq + 1,
         })
+        enqueue.emit({
+          type: 'buffer.added',
+          message: event.data,
+        } satisfies BufferAddedEmitEvent<TSendsWithoutResponse>)
       }),
       'create request': assign({
         requests: ({context, event, self, spawn}) => {
@@ -193,8 +275,11 @@ export const createConnectionMachine = <
                 domain: context.domain,
                 expectResponse: request.expectResponse,
                 from: context.name,
+                messageId: request.messageId,
                 parentRef: self,
                 responseTo: request.responseTo,
+                senderId: request.senderId,
+                seq: request.seq,
                 sources: context.target!,
                 targetOrigin: context.targetOrigin,
                 to: context.connectTo,
@@ -205,13 +290,95 @@ export const createConnectionMachine = <
           return [...context.requests, ...requests]
         },
       }),
-      'emit received message': enqueueActions(({enqueue}) => {
-        enqueue.emit(({event}) => {
-          assertEvent(event, 'message.received')
-          return {
-            type: 'message',
-            message: event.message.data,
+      'emit received message': enqueueActions(({context, enqueue, event}) => {
+        assertEvent(event, 'message.received')
+        const classified = classifyIncoming(context.inbox, event.message.data)
+        enqueue.assign({inbox: classified.inbox})
+        classified.deliver
+          .filter((message) => message.type !== MSG_DELIVERY_SKIP)
+          .forEach((message) => {
+            enqueue.emit({type: 'message', message} satisfies MessageEmitEvent<TReceives>)
+          })
+        if (classified.ackSeq !== null) {
+          enqueue.raise({
+            type: 'request',
+            data: {
+              data: {ackSeq: classified.ackSeq, senderId: event.message.data.senderId},
+              type: MSG_DELIVERY_ACK,
+            },
+          })
+        }
+      }),
+      'handle delivery ack': assign({
+        buffer: ({context, event}) => {
+          assertEvent(event, 'delivery.ack')
+          const {ackSeq, messageId, senderId} = event.message.data.data ?? {}
+          if (typeof senderId === 'string' && senderId !== context.senderId) {
+            return context.buffer
           }
+          return context.buffer.filter((entry) => {
+            if (messageId && entry.id === messageId) {
+              return false
+            }
+            return typeof ackSeq !== 'number' || entry.seq > ackSeq
+          })
+        },
+      }),
+      'note peer handshake': assign({
+        buffer: ({context, event}) => {
+          assertEvent(event, ['message.received', 'handshake.synack'])
+          const data = (event.message.data.data ?? {}) as HandshakeData
+          if (typeof data.handshakeId === 'string' && data.handshakeId !== context.handshakeNonce) {
+            return context.buffer
+          }
+          return typeof data.ackSeq === 'number'
+            ? context.buffer.filter((entry) => entry.seq > (data.ackSeq as number))
+            : context.buffer
+        },
+        inbox: ({context, event}) => {
+          assertEvent(event, ['message.received', 'handshake.synack'])
+          const data = (event.message.data.data ?? {}) as HandshakeData
+          if (typeof data.handshakeId === 'string' && data.handshakeId !== context.handshakeNonce) {
+            return context.inbox
+          }
+          const key =
+            data.senderId && event.message.data.channelId
+              ? `${event.message.data.channelId}:${data.senderId}`
+              : null
+          return resetInboxForSession(context.inbox, key, data.startSeq)
+        },
+        peerReliable: ({context, event}) => {
+          assertEvent(event, ['message.received', 'handshake.synack'])
+          const data = (event.message.data.data ?? {}) as HandshakeData
+          if (typeof data.handshakeId === 'string' && data.handshakeId !== context.handshakeNonce) {
+            return context.peerReliable
+          }
+          return (
+            typeof data.protocolVersion === 'number' &&
+            data.protocolVersion >= DELIVERY_PROTOCOL_VERSION &&
+            typeof data.senderId === 'string'
+          )
+        },
+      }),
+      'rotate handshake nonce': assign({
+        handshakeNonce: () => `hs-${uuid()}`,
+      }),
+      'retransmit pending messages': enqueueActions(({context, enqueue}) => {
+        if (!context.peerReliable) {
+          return
+        }
+        const pending = context.buffer.filter((entry) => !entry.delivered)
+        if (!pending.length) {
+          return
+        }
+        enqueue.assign({
+          buffer: context.buffer.map((entry) =>
+            entry.delivered ? entry : {...entry, attempts: entry.attempts + 1},
+          ),
+        })
+        enqueue.raise({
+          type: 'request',
+          data: pending.map((entry) => pendingToRequest(context.senderId, entry)),
         })
       }),
       'emit status': emit((_, params: {status: Status}) => {
@@ -220,16 +387,42 @@ export const createConnectionMachine = <
           status: params.status,
         } satisfies StatusEmitEvent
       }),
-      'post message': raise(({event}) => {
+      'post message': enqueueActions(({context, enqueue, event}) => {
         assertEvent(event, 'post')
-        return {
-          type: 'request' as const,
-          data: {
-            data: event.data.data,
-            expectResponse: true,
-            type: event.data.type,
-          },
+        if (event.data.type === MSG_HEARTBEAT) {
+          enqueue.raise({
+            type: 'request',
+            data: {data: event.data.data, expectResponse: true, type: event.data.type},
+          })
+          return
         }
+        if (context.buffer.length >= context.maxPendingMessages) {
+          console.warn(
+            `[@sanity/comlink] Dropping message '${event.data.type}' on client '${context.name}': pending message limit reached.`,
+          )
+          enqueue.emit({
+            type: 'delivery.dropped',
+            message: event.data,
+            reason: 'pending-limit',
+          } satisfies DeliveryDroppedEmitEvent<TSendsWithoutResponse>)
+          return
+        }
+        const entry = createPending(context, event.data)
+        if (context.peerReliable) {
+          enqueue.assign({
+            buffer: [...context.buffer, entry],
+            nextSeq: context.nextSeq + 1,
+          })
+        } else {
+          // Peers that never acknowledge delivery cannot be retried
+          // against: they would receive duplicates. Send once, as before
+          // reliable delivery existed.
+          enqueue.assign({nextSeq: context.nextSeq + 1})
+        }
+        enqueue.raise({
+          type: 'request',
+          data: pendingToRequest(context.senderId, entry),
+        })
       }),
       'remove request': enqueueActions(({context, enqueue, event}) => {
         assertEvent(event, ['request.success', 'request.failed', 'request.aborted'])
@@ -248,33 +441,38 @@ export const createConnectionMachine = <
         }
       }),
 
-      'send handshake ack': raise({
+      'send handshake ack': raise(({context}) => ({
         type: 'request',
-        data: {type: MSG_HANDSHAKE_ACK},
-      }),
+        data: {data: handshakeData(context), type: MSG_HANDSHAKE_ACK},
+      })),
       'send disconnect': raise(() => {
         return {
           type: 'request' as const,
           data: {type: MSG_DISCONNECT},
         }
       }),
-      'send handshake syn': raise({
+      'send handshake syn': raise(({context}) => ({
         type: 'request',
-        data: {type: MSG_HANDSHAKE_SYN},
-      }),
-      'send pending messages': enqueueActions(({enqueue}) => {
-        enqueue.raise(({context}) => ({
-          type: 'request',
-          data: context.buffer.map(({data, type}) => ({data, type})),
-        }))
-        enqueue.emit(({context}) => {
-          return {
-            type: 'buffer.flushed',
-            messages: context.buffer,
-          } satisfies BufferFlushedEmitEvent<TSendsWithoutResponse>
-        })
+        data: {data: handshakeData(context), type: MSG_HANDSHAKE_SYN},
+      })),
+      'send pending messages': enqueueActions(({context, enqueue}) => {
+        const pending = context.buffer.filter((entry) => !entry.delivered)
+        if (pending.length) {
+          enqueue.raise({
+            type: 'request',
+            data: pending.map((entry) => pendingToRequest(context.senderId, entry)),
+          })
+        }
+        enqueue.emit({
+          type: 'buffer.flushed',
+          messages: context.buffer.map(
+            ({data, type}) => ({data, type}) as unknown as TSendsWithoutResponse,
+          ),
+        } satisfies BufferFlushedEmitEvent<TSendsWithoutResponse>)
         enqueue.assign({
-          buffer: [],
+          buffer: context.peerReliable
+            ? context.buffer.map((entry) => (entry.delivered ? entry : {...entry, attempts: 1}))
+            : [],
         })
       }),
       'set target': assign({
@@ -285,7 +483,20 @@ export const createConnectionMachine = <
       }),
     },
     guards: {
+      'delivery exhausted': ({context}) =>
+        context.peerReliable &&
+        context.buffer.some(
+          (entry) => !entry.delivered && entry.attempts >= context.maxRetransmits,
+        ),
       'has target': ({context}) => !!context.target,
+      'is reliable peer': ({context}) => context.peerReliable,
+      'is stale handshake': ({context, event}) => {
+        if (event.type !== 'handshake.synack' && event.type !== 'message.received') {
+          return false
+        }
+        const data = (event.message.data.data ?? {}) as HandshakeData
+        return typeof data.handshakeId === 'string' && data.handshakeId !== context.handshakeNonce
+      },
       'should send heartbeats': ({context}) => context.heartbeat,
     },
   }).createMachine({
@@ -297,9 +508,17 @@ export const createConnectionMachine = <
       channelId: `chn-${uuid()}`,
       connectTo: input.connectTo,
       domain: input.domain ?? DOMAIN,
+      handshakeNonce: `hs-${uuid()}`,
       heartbeat: input.heartbeat ?? false,
+      inbox: createInboxState(),
+      maxPendingMessages: input.delivery?.maxPendingMessages ?? MAX_PENDING_MESSAGES,
+      maxRetransmits: input.delivery?.maxRetransmits ?? DELIVERY_MAX_RETRANSMITS,
       name: input.name,
+      nextSeq: 1,
+      peerReliable: false,
       requests: [],
+      retryIntervalMs: input.delivery?.retryIntervalMs ?? DELIVERY_RETRY_INTERVAL,
+      senderId: `snd-${uuid()}`,
       target: input.target,
       targetOrigin: input.targetOrigin,
     }),
@@ -330,7 +549,7 @@ export const createConnectionMachine = <
       },
       handshaking: {
         id: 'handshaking',
-        entry: [{type: 'emit status', params: {status: 'handshaking'}}],
+        entry: ['rotate handshake nonce', {type: 'emit status', params: {status: 'handshaking'}}],
         invoke: [
           {
             id: 'send syn',
@@ -369,6 +588,7 @@ export const createConnectionMachine = <
             actions: 'buffer message',
           },
           'message.received': {
+            actions: 'note peer handshake',
             target: 'connected',
           },
           'disconnect': {
@@ -379,13 +599,57 @@ export const createConnectionMachine = <
       },
       connected: {
         entry: ['send pending messages', {type: 'emit status', params: {status: 'connected'}}],
-        invoke: {
-          id: 'listen for messages',
-          src: 'listen',
-          input: listenInputFromContext({
-            exclude: [MSG_RESPONSE, MSG_HEARTBEAT],
-          }),
-        },
+        invoke: [
+          {
+            id: 'listen for messages',
+            src: 'listen',
+            input: listenInputFromContext({
+              exclude: [
+                MSG_RESPONSE,
+                MSG_HEARTBEAT,
+                MSG_DELIVERY_ACK,
+                MSG_HANDSHAKE_SYN,
+                MSG_HANDSHAKE_SYN_ACK,
+                MSG_HANDSHAKE_ACK,
+              ],
+            }),
+          },
+          {
+            id: 'listen for delivery acks',
+            src: 'listen',
+            input: listenInputFromContext({
+              include: MSG_DELIVERY_ACK,
+              responseType: 'delivery.ack',
+            }),
+          },
+          {
+            id: 'listen for syn ack',
+            src: 'listen',
+            input: listenInputFromContext({
+              include: MSG_HANDSHAKE_SYN_ACK,
+              responseType: 'handshake.synack',
+            }),
+          },
+          {
+            id: 'send delivery retry',
+            src: 'sendBackAtInterval',
+            input: ({context}) => ({
+              event: {type: 'delivery.retry'},
+              interval: context.retryIntervalMs,
+            }),
+          },
+          {
+            // A peer that reloads without the channel noticing (no
+            // heartbeat, no traffic) can only be discovered by asking.
+            // Live peers answer without disturbing the session.
+            id: 'send session probe',
+            src: 'sendBackAtInterval',
+            input: () => ({
+              event: {type: 'session.probe'},
+              interval: SESSION_PROBE_INTERVAL,
+            }),
+          },
+        ],
         on: {
           'post': {
             actions: 'post message',
@@ -395,6 +659,30 @@ export const createConnectionMachine = <
           },
           'response': {
             actions: 'respond',
+          },
+          'delivery.ack': {
+            actions: 'handle delivery ack',
+          },
+          'delivery.retry': [
+            {
+              guard: 'delivery exhausted',
+              target: '#handshaking',
+            },
+            {
+              actions: 'retransmit pending messages',
+            },
+          ],
+          'handshake.synack': [
+            {
+              guard: 'is stale handshake',
+            },
+            {
+              actions: ['note peer handshake', 'send handshake ack'],
+            },
+          ],
+          'session.probe': {
+            guard: 'is reliable peer',
+            actions: ['rotate handshake nonce', 'send handshake syn'],
           },
           'message.received': {
             actions: 'emit received message',
@@ -565,6 +853,12 @@ export const createConnection = <TSends extends Message, TReceives extends Messa
     // Store unhandled messages for potential replay
     const unhandledMessagesForType = unhandledMessages.get(message.type)
     if (unhandledMessagesForType) {
+      if (unhandledMessagesForType.size >= MAX_UNHANDLED_MESSAGES) {
+        const oldest = unhandledMessagesForType.values().next().value
+        if (oldest) {
+          unhandledMessagesForType.delete(oldest)
+        }
+      }
       unhandledMessagesForType.add(message)
     } else {
       unhandledMessages.set(message.type, new Set([message]))

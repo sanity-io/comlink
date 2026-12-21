@@ -26,7 +26,12 @@ export {createRequestMachine, type RequestActorRef, type RequestMachineContext} 
 export type {
   BufferAddedEmitEvent,
   BufferFlushedEmitEvent,
+  DeliveryAckData,
+  DeliveryAckMessage,
+  DeliveryDroppedEmitEvent,
+  DeliveryOptions,
   DisconnectMessage,
+  HandshakeData,
   HandshakeMessageType,
   HeartbeatEmitEvent,
   HeartbeatMessage,

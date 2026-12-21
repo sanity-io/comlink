@@ -183,3 +183,45 @@ Node and Channel connections can be in the following states:
 - `handshaking`: Establishing connection
 - `connected`: Active connection
 - `disconnected`: Connection terminated (Connections only)
+
+## Reliable delivery
+
+Messages are not fire-and-forget. Every message posted through a Channel or
+a Node is sequenced and retained by the sender until the receiving side
+acknowledges it. Unacknowledged messages are retransmitted periodically;
+if a peer stays unreachable — for example when an iframe reloads while the
+Channel still believes it is connected — the connection re-handshakes and
+resends everything outstanding once the new document is ready. A slow
+session probe also lets a Channel notice a reloaded peer even when
+heartbeats are disabled and no traffic is flowing.
+
+Receivers acknowledge the highest in-order message they have delivered and
+hold later arrivals until any gap is filled, so application handlers see
+each message exactly once and in the order it was sent, even when the
+underlying `postMessage` transport drops, delays, duplicates or reorders
+packets. `fetch()` requests are retained the same way: a request issued
+while disconnected is sent after reconnecting and resolves when its
+response arrives, or rejects if the response never comes.
+
+Peers that predate reliable delivery do not advertise it during the
+handshake. They are detected automatically and keep the previous
+send-once behavior, so mixed-version deployments keep working without
+receiving duplicates.
+
+Delivery is bounded: a sender retains at most 1000 unacknowledged messages
+by default. Messages beyond the limit are not dropped silently — a
+`delivery.dropped` internal event is emitted (and a warning logged), and
+pending `fetch()` promises reject. The bounds and timers can be tuned per
+Channel or Node:
+
+```ts
+const channel = controller.createChannel({
+  name: 'parent',
+  connectTo: 'child',
+  delivery: {
+    maxPendingMessages: 1000,
+    maxRetransmits: 5,
+    retryIntervalMs: 1000,
+  },
+})
+```

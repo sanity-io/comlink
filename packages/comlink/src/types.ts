@@ -1,5 +1,6 @@
 import {
   MSG_DISCONNECT,
+  type MSG_DELIVERY_ACK,
   MSG_HANDSHAKE_ACK,
   MSG_HANDSHAKE_SYN,
   MSG_HANDSHAKE_SYN_ACK,
@@ -42,7 +43,10 @@ export interface Message {
 export interface RequestData<TSends extends Message> {
   data?: MessageData
   expectResponse?: boolean
+  messageId?: string
   responseTo?: string
+  senderId?: string
+  seq?: number
   type: MessageType
   resolvable?: PromiseWithResolvers<TSends['response']>
   options?: {
@@ -50,6 +54,43 @@ export interface RequestData<TSends extends Message> {
     signal?: AbortSignal
     suppressWarnings?: boolean
   }
+}
+
+/**
+ * Options controlling reliable delivery of messages sent while a peer may
+ * be temporarily unreachable. Messages are retained until the peer
+ * acknowledges receipt, retransmitted on an interval, and only discarded
+ * once acknowledged, once a bounded pending queue overflows (which is
+ * reported, never silent), or once the connection is stopped.
+ *
+ * @public
+ */
+export interface DeliveryOptions {
+  maxPendingMessages?: number
+  maxRetransmits?: number
+  retryIntervalMs?: number
+}
+
+/**
+ * @public
+ */
+export interface DeliveryAckData {
+  ackSeq?: number
+  messageId?: string
+  senderId?: string
+  [key: string]: unknown
+}
+
+/**
+ * @internal
+ */
+export interface HandshakeData {
+  ackSeq?: number
+  handshakeId?: string
+  protocolVersion?: number
+  senderId?: string
+  startSeq?: number
+  [key: string]: unknown
 }
 
 /**
@@ -90,6 +131,15 @@ export interface BufferFlushedEmitEvent<TMessage extends Message> {
 /**
  * @public
  */
+export interface DeliveryDroppedEmitEvent<TMessage extends Message> {
+  type: 'delivery.dropped'
+  message: TMessage
+  reason: 'pending-limit'
+}
+
+/**
+ * @public
+ */
 export interface HeartbeatEmitEvent {
   type: 'heartbeat'
 }
@@ -113,6 +163,7 @@ export type MessageEmitEvent<TMessage extends Message> = {
 export type InternalEmitEvent<TSends extends Message, TReceives extends Message> =
   | BufferAddedEmitEvent<TSends>
   | BufferFlushedEmitEvent<TReceives>
+  | DeliveryDroppedEmitEvent<TSends>
   | MessageEmitEvent<TReceives>
   | StatusEmitEvent
 
@@ -126,6 +177,8 @@ export type ProtocolMessage<TMessage extends Message = Message> = {
   domain: string
   from: string
   responseTo?: string
+  senderId?: string
+  seq?: number
   to: string
   type: TMessage['type']
 }
@@ -136,6 +189,14 @@ export type ProtocolMessage<TMessage extends Message = Message> = {
 export interface ResponseMessage {
   type: typeof MSG_RESPONSE
   data: MessageData
+}
+
+/**
+ * @public
+ */
+export interface DeliveryAckMessage {
+  type: typeof MSG_DELIVERY_ACK
+  data: DeliveryAckData
 }
 
 /**
@@ -166,6 +227,7 @@ export type HandshakeMessageType =
  * @internal
  */
 export type InternalMessageType =
+  | typeof MSG_DELIVERY_ACK
   | typeof MSG_DISCONNECT
   | typeof MSG_HANDSHAKE_ACK
   | typeof MSG_HANDSHAKE_SYN

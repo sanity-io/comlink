@@ -37,6 +37,8 @@ export interface RequestMachineContext<TSends extends Message> {
   response: TSends['response'] | null
   responseTimeout: number | undefined
   responseTo: string | undefined
+  senderId: string | undefined
+  seq: number | undefined
   signal: AbortSignal | undefined
   suppressWarnings: boolean | undefined
   sources: Set<MessageEventSource>
@@ -79,10 +81,13 @@ export const createRequestMachine = <TSends extends Message>() => {
         domain: string
         expectResponse?: boolean
         from: string
+        messageId?: string
         parentRef: AnyActorRef
         resolvable?: PromiseWithResolvers<TSends['response']>
         responseTimeout?: number
         responseTo?: string
+        senderId?: string
+        seq?: number
         signal?: AbortSignal
         sources: Set<MessageEventSource> | MessageEventSource
         suppressWarnings?: boolean
@@ -186,12 +191,14 @@ export const createRequestMachine = <TSends extends Message>() => {
         domain: input.domain,
         expectResponse: input.expectResponse ?? false,
         from: input.from,
-        id: `msg-${uuid()}`,
+        id: input.messageId ?? `msg-${uuid()}`,
         parentRef: input.parentRef,
         resolvable: input.resolvable,
         response: null,
         responseTimeout: input.responseTimeout,
         responseTo: input.responseTo,
+        senderId: input.senderId,
+        seq: input.seq,
         signal: input.signal,
         sources: input.sources instanceof Set ? input.sources : new Set([input.sources]),
         suppressWarnings: input.suppressWarnings,
@@ -218,7 +225,7 @@ export const createRequestMachine = <TSends extends Message>() => {
         entry: {
           type: 'send message',
           params: ({context}) => {
-            const {channelId, data, domain, from, id, responseTo, to, type} = context
+            const {channelId, data, domain, from, id, responseTo, senderId, seq, to, type} = context
             const message = {
               channelId,
               data,
@@ -228,6 +235,8 @@ export const createRequestMachine = <TSends extends Message>() => {
               to,
               type,
               responseTo,
+              senderId,
+              seq,
             }
             return {message}
           },
