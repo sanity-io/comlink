@@ -7,12 +7,10 @@ import {
   createNode,
   createNodeMachine,
   createRequestMachine,
-  DOMAIN,
   type Message,
   type Node,
-  type ProtocolMessage,
-  type RequestMachineContext,
 } from '../src'
+import {createReleasedCompatibilityActors} from './conversions'
 import {World, type BrowsingContext} from './sim/world'
 
 type ControllerMessage = {type: 'to-node'; data: {n: number}}
@@ -20,43 +18,8 @@ type NodeMessage =
   | {type: 'to-controller'; data: {n: number}}
   | {type: 'fetch'; data: {n: number}; response: {n: number}}
 
-// The conversions of `@sanity/presentation-comlink@2.2.4`, which exchange the
-// messages of `@sanity/channels` and rename their `connectionId` on every pass
-const convertToComlinkEvent = (event: MessageEvent): MessageEvent<ProtocolMessage> => {
-  const {data} = event
-  if (
-    data &&
-    typeof data === 'object' &&
-    'domain' in data &&
-    'type' in data &&
-    'from' in data &&
-    'to' in data
-  ) {
-    if (data.domain === 'sanity/channels') {
-      data.domain = DOMAIN
-    }
-    data.channelId = data.connectionId
-    delete data.connectionId
-  }
-  return event
-}
-
-const sendAsChannelsMessage = <TSends extends Message>(
-  {context}: {context: RequestMachineContext<TSends>},
-  {message: {channelId, ...rest}}: {message: ProtocolMessage},
-): void => {
-  const message = {...rest, connectionId: channelId, domain: 'sanity/channels'}
-  context.sources.forEach((source) => {
-    source.postMessage(message, {targetOrigin: context.targetOrigin})
-  })
-}
-
-const createCompatibilityActors = <TSends extends Message>() => ({
-  listen: createListenLogic(convertToComlinkEvent),
-  requestMachine: createRequestMachine<TSends>().provide({
-    actions: {'send message': sendAsChannelsMessage},
-  }),
-})
+const createCompatibilityActors = <TSends extends Message>() =>
+  createReleasedCompatibilityActors<TSends>({createListenLogic, createRequestMachine})
 
 interface Peer {
   received: number[]

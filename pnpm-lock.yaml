@@ -302,6 +302,9 @@ importers:
       comlink-legacy:
         specifier: npm:@sanity/comlink@4.0.2
         version: '@sanity/comlink@4.0.2'
+      comlink-protocol-1:
+        specifier: npm:@sanity/comlink@4.1.0
+        version: '@sanity/comlink@4.1.0'
       fast-check:
         specifier: ^5.0.1
         version: 5.0.1
@@ -1227,6 +1230,10 @@ packages:
 
   '@sanity/comlink@4.0.2':
     resolution: {integrity: sha512-/QuEX/LAmNs5x+zLOrIoQZcWlRFY3rGskTy2dTGtheWjZpeUScCkYGFnmLxiS7xdxJwxh7rOc4kLfJFwxgT83A==}
+    engines: {node: '>=20.19 <22 || >=22.12'}
+
+  '@sanity/comlink@4.1.0':
+    resolution: {integrity: sha512-kSP8P6TVGG2gzmYgm3y5c9k/et/B1+/5ogMJ5SEq5Ke+sScXikF4It2bAdNJIfMUZf/84OiyA8iw/or1644Z3A==}
     engines: {node: '>=20.19 <22 || >=22.12'}
 
   '@sanity/parse-package-json@2.3.8':
@@ -3415,6 +3422,12 @@ snapshots:
     dependencies:
       rxjs: 7.8.2
       uuid: 13.0.2
+      xstate: 5.33.5
+
+  '@sanity/comlink@4.1.0':
+    dependencies:
+      rxjs: 7.8.2
+      uuid: 14.0.3
       xstate: 5.33.5
 
   '@sanity/parse-package-json@2.3.8':
