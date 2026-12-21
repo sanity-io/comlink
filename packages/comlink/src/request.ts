@@ -2,11 +2,13 @@ import {EMPTY, filter, fromEvent, map, take, takeUntil, type Observable} from 'r
 import {v4 as uuid} from 'uuid'
 import {
   assign,
+  fromCallback,
   fromEventObservable,
   sendTo,
   setup,
   type ActorRefFrom,
   type AnyActorRef,
+  type AnyEventObject,
 } from 'xstate'
 
 import {MSG_RESPONSE, RESPONSE_TIMEOUT_DEFAULT} from './constants'
@@ -105,7 +107,19 @@ export const createRequestMachine = <TSends extends Message>() => {
       }
     },
     actors: {
-      listen: fromEventObservable(
+      // Stopping the actor skips exit actions, so a request that is stopped while
+      // in flight (e.g. by its parent) must settle its promise on teardown.
+      'reject on stop': fromCallback<
+        AnyEventObject,
+        {requestRef: AnyActorRef; reject: (reason: Error) => void}
+      >(({input}) => {
+        return () => {
+          if (input.requestRef.getSnapshot().status === 'stopped') {
+            input.reject(new Error('Request stopped'))
+          }
+        }
+      }),
+      'listen': fromEventObservable(
         ({
           input,
         }: {
@@ -211,6 +225,13 @@ export const createRequestMachine = <TSends extends Message>() => {
         to: input.to,
         type: input.type,
       }
+    },
+    invoke: {
+      src: 'reject on stop',
+      input: ({context, self}) => ({
+        requestRef: self,
+        reject: (reason: Error) => context.resolvable?.reject(reason),
+      }),
     },
     initial: 'idle',
     on: {
