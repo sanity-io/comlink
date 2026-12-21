@@ -11,24 +11,24 @@
   },
   "dependencies": {
     "@xstate/react": "^6.1.0",
-    "react": "19.2.8",
-    "react-dom": "19.2.8",
-    "uuid": "^14.0.1"
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "uuid": "^14.0.3"
   },
   "devDependencies": {
-    "@babel/core": "^8.0.1",
-    "@rolldown/plugin-babel": "^0.2.3",
+    "@babel/core": "^8.1.9",
+    "@rolldown/plugin-babel": "^0.3.2",
     "@sanity/comlink": "workspace:*",
-    "@tailwindcss/vite": "^4.3.3",
-    "@tsconfig/vite-react": "^8.1.1",
+    "@tailwindcss/vite": "^4.3.5",
+    "@tsconfig/vite-react": "^8.1.2",
     "@types/babel__core": "^7.20.5",
-    "@types/react": "^19.2.18",
-    "@types/react-dom": "^19.2.4",
-    "@vitejs/plugin-react": "^6.0.5",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
     "babel-plugin-react-compiler": "^1.0.0",
-    "tailwindcss": "^4.3.3",
+    "tailwindcss": "^4.3.5",
     "typescript": "catalog:",
-    "vite": "^8.2.1"
+    "vite": "^8.4.4"
   },
   "engines": {
     "node": ">=22"
