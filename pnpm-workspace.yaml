@@ -6,7 +6,7 @@ allowBuilds:
   esbuild: false
 
 catalog:
-  '@sanity/pkg-utils': 13.0.20
+  '@sanity/pkg-utils': 14.3.6
   '@sanity/tsconfig': 2.2.1
   typescript: 7.0.2
   xstate: ^5.32.5
@@ -16,6 +16,7 @@ linkWorkspacePackages: deep
 minimumReleaseAge: 4320
 
 minimumReleaseAgeExclude:
+  - '@babel/*'
   - '@oxfmt/*'
   - '@oxlint/*'
   - '@oxlint-tsgolint/*'
