@@ -21,6 +21,8 @@ import type {
   ResponseMessage,
 } from './types'
 
+const MAX_TIMEOUT_DELAY = 2 ** 31 - 1
+
 const throwOnEvent =
   <T>(message?: string) =>
   (source: Observable<T>) =>
@@ -197,11 +199,14 @@ export const createRequestMachine = <TSends extends Message>() => {
       ),
     },
     guards: {
-      expectsResponse: ({context}) => context.expectResponse,
+      'expectsResponse': ({context}) => context.expectResponse,
+      'is aborted': ({context}) => !!context.signal?.aborted,
     },
     delays: {
       initialTimeout: 0,
-      responseTimeout: ({context}) => context.responseTimeout ?? RESPONSE_TIMEOUT_DEFAULT,
+      // Longer delays overflow `setTimeout`, which then fires immediately
+      responseTimeout: ({context}) =>
+        Math.min(context.responseTimeout ?? RESPONSE_TIMEOUT_DEFAULT, MAX_TIMEOUT_DELAY),
     },
   }).createMachine({
     /** @xstate-layout N4IgpgJg5mDOIC5QAoC2BDAxgCwJYDswBKAOlwgBswBiAD1gBd0GwT0AzFgJ2QNwdzoKAFVyowAewCuDItTRY8hUuSoBtAAwBdRKAAOE2P1wT8ukLUQBGAEwBWEgBYAnK+eOAzB7sB2DzY8rABoQAE9rDQc3V0cNTw8fAA4NHwBfVJCFHAJiElgwfAgCKGpNHSQQAyMBU3NLBDsrDxI7DTaAjQA2OOcNDxDwhHsNJx9Ou0TOq2cJxP9HdMyMbOU8gqL8ErUrcv1DY1qK+sbm1vaPLp6+gcRnGydo9wDGycWQLKVc9AB3dGNN6jiWCwdAwMrmKoHMxHRCJRKOEiJHwuZKBZwXKzBMKIGyYkhtAkXOweTqOHw2RJvD45Ug-P4CAH0JgsNicMA8LhwAz4fKicTSWTyZafWm-f5QcEVSE1aGgepwhFIlF9aYYrGDC4+JzEppjGzOUkeGbpDIgfASCBwczU5QQ-YyuqIAC0nRuCBd+IJXu9KSpwppZEoYDt1RMsosiEcNjdVjiJEeGisiSTHkcVgWpptuXyhWKIahjqGzi1BqRJINnVcdkcbuTLS9VYC8ISfsUAbp4vzDphCHJIyjBvJNlxNmRNexQ3sJGH43GPj8jWJrZWuXYfyoEC7YcLsbrgRsjkcvkmdgNbopVhIPhVfnsh8ClMz-tWsCkmEwcHgUvt257u8v+6Hse4xnhOdZnImVidPqCRNB4JqpEAA */
@@ -298,6 +303,11 @@ export const createRequestMachine = <TSends extends Message>() => {
         ],
       },
       awaiting: {
+        // A signal aborted before the response was awaited would never emit its abort event
+        always: {
+          guard: 'is aborted',
+          target: 'aborted',
+        },
         invoke: {
           id: 'listen for response',
           src: 'listen',

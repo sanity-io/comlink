@@ -270,7 +270,12 @@ export const createConnectionMachine = <
       'establish session': assign(({context, event}) => {
         assertEvent(event, 'message.received')
         const {instanceId, protocol, seq} = event.message.data
-        if (!protocol || instanceId === undefined || typeof seq !== 'number') {
+        if (
+          !protocol ||
+          instanceId === undefined ||
+          typeof seq !== 'number' ||
+          !Number.isSafeInteger(seq)
+        ) {
           return {protocol: undefined}
         }
         const {inbox, history} = switchInboxPeer(

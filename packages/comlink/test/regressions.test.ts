@@ -5,6 +5,7 @@ import {
   createController,
   createNode,
   MSG_HANDSHAKE_ACK,
+  MSG_HANDSHAKE_SYN,
   type ChannelInstance,
   type Connection,
   type Node,
@@ -240,6 +241,167 @@ describe('reliable delivery edge cases', () => {
     expect(controllerReceived).toEqual([0, 1])
     expect(conn!.actor.getSnapshot().status).toBe('active')
     expect(node!.actor.getSnapshot().status).toBe('active')
+  })
+
+  test('ignores handshakes from messages without a source instead of crashing the node', async () => {
+    const world = new World({
+      seed: 1,
+      network: {drop: 0, duplicate: 0, minDelay: 5, maxDelay: 5, stale: false},
+    }).install()
+    active = world
+    const top = world.createContext('top', 'https://studio.test')
+    const frame = world.createContext('frame', 'https://preview.test', {parent: top})
+
+    const received: number[] = []
+    let conn: Connection<ControllerMessage, NodeMessage> | undefined
+    let node: Node<NodeMessage, ControllerMessage> | undefined
+    const frameRealm = world.load(frame, () => {
+      node = createNode<NodeMessage, ControllerMessage>({name: 'node', connectTo: 'channel'})
+      node.on('to-node', ({n}) => {
+        received.push(n)
+      })
+      node.start()
+    })
+    await world.advance(10)
+
+    // Messages whose source is unknown, such as ones from a discarded window, can't be replied to
+    const handshake = {
+      type: 'message',
+      origin: 'https://preview.test',
+      source: null,
+      data: {
+        type: MSG_HANDSHAKE_SYN,
+        domain: 'sanity/comlink',
+        from: 'channel',
+        to: 'node',
+        id: 'syn-without-source',
+        channelId: 'chn-without-source',
+        protocol: 1,
+        seq: 0,
+      },
+    }
+    world.exec(frameRealm, () => {
+      for (const listener of Array.from(frameRealm.listeners)) listener(handshake as never)
+    })
+    await world.advance(100)
+    expect(world.errors).toEqual([])
+    expect(node!.actor.getSnapshot().matches('idle')).toBe(true)
+
+    const topRealm = world.load(top, () => {
+      conn = createConnection<ControllerMessage, NodeMessage>({
+        name: 'channel',
+        connectTo: 'node',
+        target: asTarget(frame),
+        targetOrigin: 'https://preview.test',
+      })
+      conn.start()
+      conn.connect()
+    })
+    await world.advance(500)
+    world.exec(topRealm, () => conn!.post('to-node', {n: 0}))
+    await world.advance(500)
+    expect(received).toEqual([0])
+  })
+
+  test('does not start a session from a sequence number that is not a safe integer', async () => {
+    const world = new World({
+      seed: 1,
+      network: {drop: 0, duplicate: 0, minDelay: 5, maxDelay: 5, stale: false},
+    }).install()
+    active = world
+    const top = world.createContext('top', 'https://studio.test')
+    const frame = world.createContext('frame', 'https://preview.test', {parent: top})
+
+    const received: number[] = []
+    let conn: Connection<ControllerMessage, NodeMessage> | undefined
+    const topRealm = world.load(top, () => {
+      conn = createConnection<ControllerMessage, NodeMessage>({
+        name: 'channel',
+        connectTo: 'node',
+        target: asTarget(frame),
+        targetOrigin: 'https://preview.test',
+      })
+      conn.start()
+    })
+    const frameRealm = world.load(frame, () => {
+      const node = createNode<NodeMessage, ControllerMessage>({name: 'node', connectTo: 'channel'})
+      node.on('to-node', ({n}) => {
+        received.push(n)
+      })
+      node.start()
+    })
+    await world.advance(100)
+
+    // A peer announcing an unreachable sequence number would otherwise discard every later message
+    const channelId = conn!.actor.getSnapshot().context.channelId
+    world.exec(frameRealm, () => {
+      const handshake = {
+        type: 'message',
+        origin: 'https://studio.test',
+        source: top,
+        data: {
+          type: MSG_HANDSHAKE_SYN,
+          domain: 'sanity/comlink',
+          from: 'channel',
+          to: 'node',
+          id: 'syn-with-infinite-seq',
+          channelId,
+          protocol: 1,
+          seq: Number.POSITIVE_INFINITY,
+        },
+      }
+      for (const listener of Array.from(frameRealm.listeners)) listener(handshake as never)
+    })
+    world.exec(topRealm, () => conn!.connect())
+    await world.advance(1_000)
+    world.exec(topRealm, () => conn!.post('to-node', {n: 0}))
+    await world.advance(2_000)
+    expect(received).toEqual([0])
+  })
+
+  test('calls back with the current status only when it matches the filter', async () => {
+    const world = new World({
+      seed: 1,
+      network: {drop: 0, duplicate: 0, minDelay: 5, maxDelay: 5, stale: false},
+    }).install()
+    active = world
+    const top = world.createContext('top', 'https://studio.test')
+    const frame = world.createContext('frame', 'https://preview.test', {parent: top})
+
+    let node: Node<NodeMessage, ControllerMessage> | undefined
+    const frameRealm = world.load(frame, () => {
+      node = createNode<NodeMessage, ControllerMessage>({name: 'node', connectTo: 'channel'})
+      node.start()
+    })
+    world.load(
+      top,
+      () => {
+        const conn = createConnection<ControllerMessage, NodeMessage>({
+          name: 'channel',
+          connectTo: 'node',
+          target: asTarget(frame),
+          targetOrigin: 'https://preview.test',
+        })
+        conn.start()
+        conn.connect()
+      },
+      1_000,
+    )
+    await world.advance(10)
+
+    const seen: string[] = []
+    world.exec(frameRealm, () => {
+      node!.onStatus(() => {})
+    })
+    await world.advance(10)
+    world.exec(frameRealm, () => {
+      node!.onStatus((status) => seen.push(status), 'idle')
+      node!.onStatus((status) => seen.push(status), 'connected')
+    })
+    expect(seen).toEqual(['idle'])
+
+    await world.advance(1_000)
+    expect(seen).toEqual(['idle', 'connected'])
   })
 
   test('does not send a handshake ack when disconnecting during handshaking', async () => {
