@@ -57,6 +57,7 @@ import type {
   StatusEmitEvent,
   WithoutResponse,
 } from './types'
+import {cloneMessage} from './util'
 
 /**
  * @public
@@ -796,10 +797,16 @@ export const createConnection = <TSends extends Message, TReceives extends Messa
       messagesToReplay.forEach(async ({data, id}) => {
         const response = await handler(data)
         if (response) {
+          let cloned: typeof response
+          try {
+            cloned = cloneMessage(response)
+          } catch {
+            return
+          }
           actor.send({
             type: 'response',
             respondTo: id,
-            data: response,
+            data: cloned,
           })
         }
       })
@@ -841,7 +848,7 @@ export const createConnection = <TSends extends Message, TReceives extends Messa
     type: TType,
     data?: TMessage['data'],
   ) => {
-    const _data = {type, data} as WithoutResponse<TMessage>
+    const _data = cloneMessage({type, data} as WithoutResponse<TMessage>)
     actor.send({type: 'post', data: _data})
   }
 
@@ -853,7 +860,13 @@ export const createConnection = <TSends extends Message, TReceives extends Messa
       handlers.forEach(async (handler) => {
         const response = await handler(message.data)
         if (response) {
-          actor.send({type: 'response', respondTo: message.id, data: response})
+          let cloned: typeof response
+          try {
+            cloned = cloneMessage(response)
+          } catch {
+            return
+          }
+          actor.send({type: 'response', respondTo: message.id, data: cloned})
         }
       })
       return

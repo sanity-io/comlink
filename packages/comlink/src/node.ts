@@ -57,7 +57,7 @@ import type {
   StatusEmitEvent,
   WithoutResponse,
 } from './types'
-import {createPromiseWithResolvers} from './util'
+import {cloneMessage, createPromiseWithResolvers} from './util'
 
 /**
  * @public
@@ -916,7 +916,7 @@ export const createNode = <TSends extends Message, TReceives extends Message>(
     type: TType,
     data?: TMessage['data'],
   ) => {
-    const _data = {type, data} as WithoutResponse<TMessage>
+    const _data = cloneMessage({type, data} as WithoutResponse<TMessage>)
     actor.send({type: 'post', data: _data})
   }
 
@@ -932,6 +932,13 @@ export const createNode = <TSends extends Message, TReceives extends Message>(
     const {responseTimeout = FETCH_TIMEOUT_DEFAULT, signal, suppressWarnings} = options || {}
 
     const resolvable = createPromiseWithResolvers<TSends['response']>()
+    let _data: WithoutResponse<TMessage>
+    try {
+      _data = cloneMessage({type, data} as WithoutResponse<TMessage>)
+    } catch (error) {
+      resolvable.reject(error)
+      return resolvable.promise as never
+    }
     if (signal?.aborted) {
       resolvable.reject(new Error('Request aborted'))
     } else if (signal) {
@@ -944,8 +951,6 @@ export const createNode = <TSends extends Message, TReceives extends Message>(
       signal.addEventListener('abort', onAbort, {once: true})
       resolvable.promise.then(cleanup, cleanup)
     }
-    const _data = {type, data} as WithoutResponse<TMessage>
-
     if (!signal?.aborted) {
       actor.send({
         type: 'post',

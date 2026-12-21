@@ -1,3 +1,8 @@
+/** Returns a clone of `value`, or throws if it cannot be sent with `postMessage`. */
+export function cloneMessage<T>(value: T): T {
+  return structuredClone(value)
+}
+
 // Returns Promise.withResolvers or polyfill if unavailable
 export function createPromiseWithResolvers<T = unknown>(): {
   promise: Promise<T>
