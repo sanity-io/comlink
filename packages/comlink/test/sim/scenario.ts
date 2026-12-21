@@ -13,17 +13,45 @@ import {
 /** The parts of a comlink build a scenario exercises */
 export type Implementation = Pick<typeof Comlink, 'createController' | 'createNode'>
 
+/** What is known about the peers of a channel when a message is forged */
+export interface ForgeContext {
+  /** Identifies the connection, `undefined` when it is unknown */
+  channelId: string | undefined
+  /** Identifies the node instance, `undefined` when it is unknown */
+  instanceId: string | undefined
+}
+
+/**
+ * Fields of a message that a correct peer never sends, and that must neither
+ * break a peer nor the messages of the session it is in
+ */
+export type Forgery = (context: ForgeContext) => Record<string, unknown> | string | number | null
+
 export type ScenarioEvent =
   | {at: number; kind: 'controller-post'; channel: number; count: number}
-  | {at: number; kind: 'node-post'; frame: number; channel: number; count: number}
-  | {at: number; kind: 'fetch'; frame: number; channel: number}
+  | {at: number; kind: 'node-post'; frame: number; channel: number; replica?: number; count: number}
+  | {at: number; kind: 'fetch'; frame: number; channel: number; replica?: number}
   | {at: number; kind: 'reload'; frame: number; downtime: number}
+  /** Stops a node and starts another in its place, like an effect that runs again */
+  | {at: number; kind: 'replace'; frame: number; channel: number; replica?: number}
   | {at: number; kind: 'outage'; frame: number; direction: 'up' | 'down' | 'both'; duration: number}
+  | {
+      at: number
+      kind: 'forge'
+      frame: number
+      channel: number
+      replica?: number
+      to: 'node' | 'connection'
+      /** Index into the {@link ScenarioOptions.forgeries} for the recipient */
+      forgery: number
+    }
 
 export interface Scenario {
   seed: number
   frames: number
   channels: number
+  /** Nodes in every iframe that share the name of a channel, one by default */
+  replicas?: number
   heartbeat: boolean
   network: NetworkConditions
   /** Length of the adversarial phase, after which the network becomes perfect */
@@ -38,17 +66,23 @@ export interface ScenarioOptions {
   inspect?: boolean
   /** Time given to recover after the adversarial phase */
   calm?: number
+  /** Messages peers may send, far more than it takes them to settle */
+  budget?: number
+  /** Messages that `forge` events post, as if sent by the peer of their recipient */
+  forgeries?: {node: Forgery[]; connection: Forgery[]}
   trace?: (line: string) => void
 }
 
 /**
  * - `lost`: a message or fetch response was never delivered
+ * - `skipped`: a node never received a message that was sent before it took the
+ *   place of another, which the nodes that share its name did receive
  * - `disordered`: a receiver got a message twice or out of order, or a fetch was handled twice
  * - `diverged`: peers did not settle into a connected state with nothing left to send
  * - `leaked`: timers or listeners outlived the peers that created them
  * - `crashed`: an error was thrown
  */
-export type ViolationKind = 'lost' | 'disordered' | 'diverged' | 'leaked' | 'crashed'
+export type ViolationKind = 'lost' | 'skipped' | 'disordered' | 'diverged' | 'leaked' | 'crashed'
 
 export interface ScenarioReport {
   /** Each formatted as `kind: description` */
@@ -65,8 +99,11 @@ interface Incarnation {
   label: string
   frame: number
   channel: number
+  replica: number
   realm: Realm
   node: Comlink.Node<NodeMessage, ControllerMessage>
+  /** Whether the node was stopped while its document lives on */
+  stopped: boolean
   status: string
   sent: number
   received: number[]
@@ -84,7 +121,12 @@ interface DeliveryState {
 interface InspectableActor {
   getSnapshot: () => {
     status: string
-    context: DeliveryState
+    context: DeliveryState & {
+      channelId?: string | null
+      connectTo?: string
+      instanceId?: string
+      target?: unknown
+    }
     children: Record<string, unknown>
   }
 }
@@ -120,11 +162,15 @@ export const runScenario = async (
     node: nodeImpl,
     inspect = false,
     calm = 60_000,
+    budget = 10_000,
+    forgeries,
     trace,
   }: ScenarioOptions,
 ): Promise<ScenarioReport> => {
+  const replicas = scenario.replicas ?? 1
   const world = new World({seed: scenario.seed, network: scenario.network}).install()
   world.trace = trace
+  world.budget = budget
   const violations: string[] = []
   const violate = (kind: ViolationKind, message: string) => violations.push(`${kind}: ${message}`)
   try {
@@ -167,41 +213,51 @@ export const runScenario = async (
       }
     })
 
-    // Iframe pages, one node per channel
+    // Iframe pages, with nodes for every channel
     const incarnations: Incarnation[] = []
     const current = new Map<string, Incarnation>()
+    const replaced = new Set<string>()
+    const startNode = (realm: Realm, frame: number, channel: number, replica: number) => {
+      const node = nodeImpl.createNode<NodeMessage, ControllerMessage>({
+        name: nodeName(channel),
+        connectTo: channelName(channel),
+      })
+      const incarnation: Incarnation = {
+        label: `frame-${frame}/${nodeName(channel)}.${replica}#${realm.generation}.${incarnations.length}`,
+        frame,
+        channel,
+        replica,
+        realm,
+        node,
+        stopped: false,
+        status: 'idle',
+        sent: 0,
+        received: [],
+        fetches: [],
+      }
+      node.on('to-node', ({n}) => {
+        incarnation.received.push(n)
+      })
+      node.onStatus((status) => {
+        incarnation.status = status
+      })
+      node.start()
+      incarnations.push(incarnation)
+      current.set(`${frame}/${channel}/${replica}`, incarnation)
+    }
     const loadFrame = (frame: number, delay: number) => {
       for (const incarnation of incarnations) {
-        if (incarnation.frame === frame) current.delete(`${frame}/${incarnation.channel}`)
+        if (incarnation.frame === frame) {
+          current.delete(`${frame}/${incarnation.channel}/${incarnation.replica}`)
+        }
       }
       world.load(
         frames[frame]!,
         (realm) => {
           for (let channel = 0; channel < scenario.channels; channel++) {
-            const node = nodeImpl.createNode<NodeMessage, ControllerMessage>({
-              name: nodeName(channel),
-              connectTo: channelName(channel),
-            })
-            const incarnation: Incarnation = {
-              label: `frame-${frame}/${nodeName(channel)}#${realm.generation}`,
-              frame,
-              channel,
-              realm,
-              node,
-              status: 'idle',
-              sent: 0,
-              received: [],
-              fetches: [],
+            for (let replica = 0; replica < replicas; replica++) {
+              startNode(realm, frame, channel, replica)
             }
-            node.on('to-node', ({n}) => {
-              incarnation.received.push(n)
-            })
-            node.onStatus((status) => {
-              incarnation.status = status
-            })
-            node.start()
-            incarnations.push(incarnation)
-            current.set(`${frame}/${channel}`, incarnation)
           }
         },
         delay,
@@ -225,7 +281,9 @@ export const runScenario = async (
           break
         }
         case 'node-post': {
-          const incarnation = current.get(`${event.frame}/${event.channel}`)
+          const incarnation = current.get(
+            `${event.frame}/${event.channel}/${(event.replica ?? 0) % replicas}`,
+          )
           if (!incarnation || incarnation.realm.dead) break
           world.exec(incarnation.realm, () => {
             for (let index = 0; index < event.count; index++) {
@@ -238,7 +296,9 @@ export const runScenario = async (
           break
         }
         case 'fetch': {
-          const incarnation = current.get(`${event.frame}/${event.channel}`)
+          const incarnation = current.get(
+            `${event.frame}/${event.channel}/${(event.replica ?? 0) % replicas}`,
+          )
           if (!incarnation || incarnation.realm.dead) break
           const n = incarnation.fetches.length
           incarnation.fetches.push('pending')
@@ -260,11 +320,53 @@ export const runScenario = async (
         case 'reload':
           loadFrame(event.frame, event.downtime)
           break
+        case 'replace': {
+          const replica = (event.replica ?? 0) % replicas
+          const key = `${event.frame}/${event.channel}/${replica}`
+          const incarnation = current.get(key)
+          if (!incarnation || incarnation.realm.dead) break
+          replaced.add(key)
+          world.exec(incarnation.realm, () => {
+            incarnation.node.stop()
+            incarnation.stopped = true
+            startNode(incarnation.realm, event.frame, event.channel, replica)
+          })
+          break
+        }
         case 'outage': {
           const frame = frames[event.frame]!
           const duration = Math.min(event.duration, Math.max(0, scenario.duration - event.at))
           if (event.direction !== 'up') world.cut(top, frame, duration)
           if (event.direction !== 'down') world.cut(frame, top, duration)
+          break
+        }
+        case 'forge': {
+          const candidates = forgeries?.[event.to] ?? []
+          const forgery = candidates[event.forgery % Math.max(1, candidates.length)]
+          const frame = frames[event.frame]!
+          const incarnation = current.get(
+            `${event.frame}/${event.channel}/${(event.replica ?? 0) % replicas}`,
+          )
+          if (!forgery || !top.realm || !frame.realm) break
+          const connection = Array.from(connections, (actor) => actor.getSnapshot()).find(
+            ({status, context}) =>
+              status === 'active' &&
+              context.connectTo === nodeName(event.channel) &&
+              context.target === frame,
+          )
+          const fields = forgery({
+            channelId: connection?.context.channelId ?? undefined,
+            instanceId: incarnation?.node.actor.getSnapshot().context.instanceId,
+          })
+          const [from, to, sender, recipient] =
+            event.to === 'node'
+              ? [channelName(event.channel), nodeName(event.channel), top, frame]
+              : [nodeName(event.channel), channelName(event.channel), frame, top]
+          const message =
+            fields && typeof fields === 'object'
+              ? {domain: 'sanity/comlink', id: `forged-${event.at}`, from, to, ...fields}
+              : fields
+          world.exec(sender.realm!, () => recipient.postMessage(message, {targetOrigin: '*'}))
           break
         }
         default:
@@ -280,25 +382,29 @@ export const runScenario = async (
     // reloaded instance never acknowledged is delivered again to its successor.
     for (let frame = 0; frame < scenario.frames; frame++) {
       for (let channel = 0; channel < scenario.channels; channel++) {
-        const instances = incarnations.filter((i) => i.frame === frame && i.channel === channel)
-        const seen = new Set<number>()
-        for (const instance of instances) {
-          if (!isContiguous(instance.received)) {
+        for (let replica = 0; replica < replicas; replica++) {
+          const instances = incarnations.filter(
+            (i) => i.frame === frame && i.channel === channel && i.replica === replica,
+          )
+          const seen = new Set<number>()
+          for (const instance of instances) {
+            if (!isContiguous(instance.received)) {
+              violate(
+                'disordered',
+                `${instance.label} received controller messages ${instance.received.join(',')}`,
+              )
+            }
+            instance.received.forEach((n) => seen.add(n))
+          }
+          const missing = Array.from({length: sent[channel]!}, (_, n) => n).filter(
+            (n) => !seen.has(n),
+          )
+          if (missing.length) {
             violate(
-              'disordered',
-              `${instance.label} received controller messages ${instance.received.join(',')}`,
+              replaced.has(`${frame}/${channel}/${replica}`) ? 'skipped' : 'lost',
+              `frame-${frame}/${nodeName(channel)}.${replica} never received controller messages ${missing.join(',')} of ${sent[channel]}`,
             )
           }
-          instance.received.forEach((n) => seen.add(n))
-        }
-        const missing = Array.from({length: sent[channel]!}, (_, n) => n).filter(
-          (n) => !seen.has(n),
-        )
-        if (missing.length) {
-          violate(
-            'lost',
-            `frame-${frame}/${nodeName(channel)} never received controller messages ${missing.join(',')} of ${sent[channel]}`,
-          )
         }
       }
     }
@@ -307,7 +413,7 @@ export const runScenario = async (
     // order. Instances that are still alive have all their messages delivered.
     for (const incarnation of incarnations) {
       const values = received.get(incarnation.label) ?? []
-      const alive = !incarnation.realm.dead
+      const alive = !incarnation.realm.dead && !incarnation.stopped
       if (!isContiguous(values, 0) || values.length > incarnation.sent) {
         violate(
           'disordered',
@@ -369,7 +475,7 @@ export const runScenario = async (
         }
       }
       for (const incarnation of incarnations) {
-        if (!incarnation.realm.dead) {
+        if (!incarnation.realm.dead && !incarnation.stopped) {
           leftovers(incarnation.label, incarnation.node.actor.getSnapshot())
         }
       }
@@ -382,7 +488,9 @@ export const runScenario = async (
     // Tearing everything down leaves no timers or listeners behind
     world.exec(top.realm!, () => controller!.destroy())
     for (const incarnation of incarnations) {
-      if (!incarnation.realm.dead) world.exec(incarnation.realm, () => incarnation.node.stop())
+      if (!incarnation.realm.dead && !incarnation.stopped) {
+        world.exec(incarnation.realm, () => incarnation.node.stop())
+      }
     }
     await world.advance(10_000)
     const realms = [top, ...frames]
@@ -395,6 +503,9 @@ export const runScenario = async (
     }
 
     world.errors.forEach((error) => violate('crashed', String(error)))
+    if (world.exhausted) {
+      violate('diverged', `peers kept exchanging messages, ${world.stats.sent} were sent`)
+    }
     return {violations, stats: {...world.stats}}
   } finally {
     world.dispose()

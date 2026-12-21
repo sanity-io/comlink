@@ -33,31 +33,58 @@ interface ScenarioOptions {
   reloads?: boolean
   /** Cut the link between the main window and an iframe for a while, in one or both directions */
   outages?: boolean
+  /** Have up to this many nodes share a name in every iframe, one by default */
+  replicas?: number
+  /** Stop nodes and start others in their place, while their iframe stays loaded */
+  replacements?: boolean
+  /** Post messages that a correct peer doesn't send */
+  forgeries?: boolean
 }
 
 export const scenarioArbitrary = ({
   network = adversarialNetwork,
   reloads = true,
   outages = true,
+  replicas: maxReplicas = 1,
+  replacements = false,
+  forgeries = false,
 }: ScenarioOptions = {}): fc.Arbitrary<Scenario> =>
   fc
     .record({
       seed: fc.integer({min: 0, max: 2 ** 31 - 1}),
       frames: fc.integer({min: 1, max: 3}),
       channels: fc.integer({min: 1, max: 2}),
+      replicas: fc.integer({min: 1, max: maxReplicas}),
       heartbeat: fc.boolean(),
       network,
     })
-    .chain(({seed, frames, channels, heartbeat, network: conditions}) => {
+    .chain(({seed, frames, channels, replicas, heartbeat, network: conditions}) => {
       const at = fc.integer({min: 0, max: DURATION})
       const frame = fc.integer({min: 0, max: frames - 1})
       const channel = fc.integer({min: 0, max: channels - 1})
+      const replica = fc.integer({min: 0, max: replicas - 1})
       const count = fc.integer({min: 1, max: 6})
       const events: Array<fc.Arbitrary<ScenarioEvent>> = [
         fc.record({at, kind: fc.constant('controller-post'), channel, count}),
-        fc.record({at, kind: fc.constant('node-post'), frame, channel, count}),
-        fc.record({at, kind: fc.constant('fetch'), frame, channel}),
+        fc.record({at, kind: fc.constant('node-post'), frame, channel, replica, count}),
+        fc.record({at, kind: fc.constant('fetch'), frame, channel, replica}),
       ]
+      if (replacements) {
+        events.push(fc.record({at, kind: fc.constant('replace'), frame, channel, replica}))
+      }
+      if (forgeries) {
+        events.push(
+          fc.record({
+            at,
+            kind: fc.constant('forge'),
+            frame,
+            channel,
+            replica,
+            to: fc.constantFrom('node', 'connection'),
+            forgery: fc.nat({max: 255}),
+          }),
+        )
+      }
       if (reloads) {
         events.push(
           fc.record({
@@ -83,6 +110,7 @@ export const scenarioArbitrary = ({
         seed,
         frames,
         channels,
+        replicas,
         heartbeat,
         network: conditions,
         duration: DURATION,
