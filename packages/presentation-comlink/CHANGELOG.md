@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.2.6
+
+### Patch Changes
+
+- [#174](https://github.com/sanity-io/comlink/pull/174) [`3fe9ed0`](https://github.com/sanity-io/comlink/commit/3fe9ed0b1e590c467be6295db5c29596c1d97db8) Thanks [@stipsan](https://github.com/stipsan)! - Fix the compatibility actors erasing the channel id of messages when several listeners share a window, which kept peers with reliable delivery from delivering and acknowledging them, including those of channels that don't use the compatibility actors.
+- Updated dependencies [[`3fe9ed0`](https://github.com/sanity-io/comlink/commit/3fe9ed0b1e590c467be6295db5c29596c1d97db8), [`3fe9ed0`](https://github.com/sanity-io/comlink/commit/3fe9ed0b1e590c467be6295db5c29596c1d97db8), [`3fe9ed0`](https://github.com/sanity-io/comlink/commit/3fe9ed0b1e590c467be6295db5c29596c1d97db8)]:
+  - @sanity/comlink@4.1.2
+
 ## 2.2.5
 
 ### Patch Changes

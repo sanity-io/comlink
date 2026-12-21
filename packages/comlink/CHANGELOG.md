@@ -1,5 +1,22 @@
 # Changelog
 
+## 4.1.2
+
+### Patch Changes
+
+- [#174](https://github.com/sanity-io/comlink/pull/174) [`3fe9ed0`](https://github.com/sanity-io/comlink/commit/3fe9ed0b1e590c467be6295db5c29596c1d97db8) Thanks [@stipsan](https://github.com/stipsan)! - Fix connections handshaking over and over, without delivering what nodes send, when several nodes in a window share a name. Visual Editing and the loaders each connect a node named `loaders`, for instance. Every node with the name now takes part in the session: messages are retained until each of them acknowledged them, and what each node sends is sequenced on its own.
+
+- [#174](https://github.com/sanity-io/comlink/pull/174) [`3fe9ed0`](https://github.com/sanity-io/comlink/commit/3fe9ed0b1e590c467be6295db5c29596c1d97db8) Thanks [@stipsan](https://github.com/stipsan)! - Fix more edge cases of reliable delivery:
+  
+  - Ignore handshakes that advertise reliable delivery with a sequence number, protocol version or peer id that can't be used, instead of connecting without acknowledgements or stopping the actor.
+  - Deliver to a reloaded peer that first receives an outdated handshake, which previously never delivered anything sent after it.
+  - Reject a `fetch` made after the node was stopped, and resolve a `fetch` that is answered without data, instead of leaving them pending.
+  - Accept `responseTimeout` in the options of `fetch` on the `Node` type.
+  - Keep the channel id of messages when the compatibility map passed to `createListenLogic` removes it, which released versions of `@sanity/presentation-comlink` do when several listeners share a window, including the listeners of another copy of the library.
+  - Deliver what nodes without reliable delivery send while a connection handshakes again, instead of dropping it.
+
+- [#174](https://github.com/sanity-io/comlink/pull/174) [`3fe9ed0`](https://github.com/sanity-io/comlink/commit/3fe9ed0b1e590c467be6295db5c29596c1d97db8) Thanks [@stipsan](https://github.com/stipsan)! - Advertise version 2 of the reliable delivery protocol, and exchange messages without acknowledgements with the peers of 4.1.0 and 4.1.1, as with the releases before them. Those two releases handshake over and over when several nodes in a window share a name, and discard what they are sent when the compatibility actors of `@sanity/presentation-comlink` erase its channel id. Updating either side of a connection now restores delivery, and reliable delivery takes this release on both sides.
+
 ## 4.1.1
 
 ### Patch Changes
