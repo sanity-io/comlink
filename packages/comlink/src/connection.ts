@@ -57,7 +57,6 @@ import type {
   StatusEmitEvent,
   WithoutResponse,
 } from './types'
-import {cloneMessage} from './util'
 
 /**
  * @public
@@ -799,7 +798,7 @@ export const createConnection = <TSends extends Message, TReceives extends Messa
         if (response) {
           let cloned: typeof response
           try {
-            cloned = cloneMessage(response)
+            cloned = structuredClone(response)
           } catch {
             return
           }
@@ -848,7 +847,7 @@ export const createConnection = <TSends extends Message, TReceives extends Messa
     type: TType,
     data?: TMessage['data'],
   ) => {
-    const _data = cloneMessage({type, data} as WithoutResponse<TMessage>)
+    const _data = structuredClone({type, data} as WithoutResponse<TMessage>)
     actor.send({type: 'post', data: _data})
   }
 
@@ -862,7 +861,7 @@ export const createConnection = <TSends extends Message, TReceives extends Messa
         if (response) {
           let cloned: typeof response
           try {
-            cloned = cloneMessage(response)
+            cloned = structuredClone(response)
           } catch {
             return
           }
