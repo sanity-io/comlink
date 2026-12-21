@@ -19,9 +19,15 @@ libraries. Standard commands are documented in `README.md` and defined in the ro
   access are required.
 - Root scripts: `pnpm build` (packages only — the root `build` filters out `apps/*`),
   `pnpm type-check`, `pnpm lint` (oxlint, type-aware), `pnpm test` (vitest via turbo).
-- `pnpm test` currently reports "No test files found" and passes via
-  `--pass-with-no-tests`; that is expected on `main`, not a failure.
-- `pnpm lint` emits pre-existing warnings (currently ~20) but 0 errors; a clean lint run
+- `pnpm test` runs the vitest suites of both packages. The tests of
+  `packages/presentation-comlink` import `@sanity/comlink` from `packages/comlink/dist`,
+  which turbo builds first. When running vitest inside that package instead, run
+  `pnpm build` in `packages/comlink` after changing its source.
+- The `test/fuzz.test.ts` of both packages run generated scenarios in a simulated browser
+  (`packages/comlink/test/sim`). `FUZZ_RUNS` (default 100) sets how many scenarios each
+  property explores, and `FUZZ_SEED` which ones; a failure prints the seed and a minimal
+  scenario to replay. Shrinking a failure found with many runs can take several minutes.
+- `pnpm lint` emits pre-existing warnings (currently ~60) but 0 errors; a clean lint run
   still has warnings.
 - `pnpm dev` runs `turbo run dev`: it watch-builds the packages AND starts the playground
   Vite dev server at http://localhost:5173/ (routes `/` and `/frame/`). It is a
