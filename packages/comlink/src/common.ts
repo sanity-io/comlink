@@ -80,20 +80,28 @@ type CompatMap = (event: MessageEvent<ProtocolMessage>) => MessageEvent<Protocol
 // Every listener of a window receives the same message, so a map that converts
 // messages in place is applied to messages it already converted, and to those
 // of other channels. Released versions of `@sanity/presentation-comlink` erase
-// the channel id when that happens, which reliable delivery depends on.
+// the channel id when that happens, which reliable delivery depends on. Other
+// copies of this library may do so in between the listeners of this one.
+const channelIds = new WeakMap<object, string>()
+
+const readMessage = (data: unknown): Partial<ProtocolMessage> | undefined =>
+  data && typeof data === 'object' ? data : undefined
+
 const keepChannelId =
   (compatMap: CompatMap): CompatMap =>
   (event) => {
-    const {data} = event
-    const channelId = data && typeof data === 'object' ? data.channelId : undefined
+    const received = readMessage(event.data)
+    const channelId = received?.channelId ?? (received && channelIds.get(received))
     const mapped = compatMap(event)
-    if (
-      channelId !== undefined &&
-      mapped.data &&
-      typeof mapped.data === 'object' &&
-      mapped.data.channelId === undefined
-    ) {
-      mapped.data.channelId = channelId
+    const converted = readMessage(mapped.data)
+    if (!converted) {
+      return mapped
+    }
+    if (converted.channelId === undefined && channelId !== undefined) {
+      converted.channelId = channelId
+    }
+    if (received && converted.channelId !== undefined) {
+      channelIds.set(received, converted.channelId)
     }
     return mapped
   }

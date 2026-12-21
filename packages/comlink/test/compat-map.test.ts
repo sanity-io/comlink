@@ -7,10 +7,12 @@ import {
   createNode,
   createNodeMachine,
   createRequestMachine,
+  DELIVERY_PROTOCOL_VERSION,
   type Message,
   type Node,
 } from '../src'
 import {createReleasedCompatibilityActors} from './conversions'
+import {converting} from './implementations'
 import {World, type BrowsingContext} from './sim/world'
 
 type ControllerMessage = {type: 'to-node'; data: {n: number}}
@@ -37,7 +39,11 @@ afterEach(() => {
   active = undefined
 })
 
-const setup = (peers: Array<{name: string; connectTo: string; compatibility: boolean}>) => {
+const setup = (
+  peers: Array<{name: string; connectTo: string; compatibility: boolean}>,
+  // Starts once the nodes did, so its listeners are added in between theirs
+  bystander?: () => void,
+) => {
   const world = new World({seed: 1}).install()
   active = world
   const top = world.createContext('top', 'https://studio.test')
@@ -61,6 +67,7 @@ const setup = (peers: Array<{name: string; connectTo: string; compatibility: boo
       node.start()
       nodes.push({received, node, post: (n) => node.post('to-controller', {n})})
     }
+    bystander?.()
   })
   const topRealm = world.load(top, () => {
     const controller = createController({targetOrigin: 'https://preview.test'})
@@ -147,5 +154,17 @@ test('delivers on channels that share their windows with such a compatibility ma
   await peers.world.advance(1_000)
 
   expect(await exchange(peers, peers.nodes[1]!, peers.channels[1]!)).toEqual(delivered)
+  expect(await exchange(peers, peers.nodes[0]!, peers.channels[0]!)).toEqual(delivered)
+})
+
+test('delivers when another copy of the library erases channel ids in between its listeners', async () => {
+  const peers = setup(
+    [{name: 'visual-editing', connectTo: 'presentation', compatibility: true}],
+    () => converting.outdated.createNode({name: 'loaders', connectTo: 'presentation'}).start(),
+  )
+  await peers.world.advance(1_000)
+
+  const {node} = peers.nodes[0]!
+  expect(node.actor.getSnapshot().context.protocol).toBe(DELIVERY_PROTOCOL_VERSION)
   expect(await exchange(peers, peers.nodes[0]!, peers.channels[0]!)).toEqual(delivered)
 })
