@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.2.5
+
+### Patch Changes
+
+- [#124](https://github.com/sanity-io/comlink/pull/124) [`1f4190b`](https://github.com/sanity-io/comlink/commit/1f4190b8a8e629dad5fe87d36a910a5dfa67fa52) Thanks [@squiggler-app](https://github.com/apps/squiggler-app)! - fix(deps): update dependency xstate to ^5.33.5
+- Updated dependencies [[`8d8c3fc`](https://github.com/sanity-io/comlink/commit/8d8c3fc4a3aad8e3feee802ad1252e843ae8cc80), [`1f4190b`](https://github.com/sanity-io/comlink/commit/1f4190b8a8e629dad5fe87d36a910a5dfa67fa52), [`faefcdc`](https://github.com/sanity-io/comlink/commit/faefcdca80160cb4ef089fd8dc5336dd95f06e3c), [`4020993`](https://github.com/sanity-io/comlink/commit/4020993928cf3b7fd83261ff6dbfa0a106fe920d), [`1f4190b`](https://github.com/sanity-io/comlink/commit/1f4190b8a8e629dad5fe87d36a910a5dfa67fa52)]:
+  - @sanity/comlink@4.1.1
+
 ## 2.2.4
 
 ### Patch Changes
