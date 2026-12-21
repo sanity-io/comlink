@@ -16,7 +16,7 @@
     "uuid": "^14.0.1"
   },
   "devDependencies": {
-    "@babel/core": "^8.0.1",
+    "@babel/core": "^8.1.9",
     "@rolldown/plugin-babel": "^0.2.3",
     "@sanity/comlink": "workspace:*",
     "@tailwindcss/vite": "^4.3.3",
