@@ -17,7 +17,7 @@
   },
   "devDependencies": {
     "@babel/core": "^8.0.1",
-    "@rolldown/plugin-babel": "^0.2.3",
+    "@rolldown/plugin-babel": "^0.3.2",
     "@sanity/comlink": "workspace:*",
     "@tailwindcss/vite": "^4.3.3",
     "@tsconfig/vite-react": "^8.1.1",
