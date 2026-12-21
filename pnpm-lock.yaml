@@ -138,14 +138,14 @@ importers:
   packages/presentation-comlink:
     dependencies:
       '@sanity/client':
-        specifier: ^7.26.2
-        version: 7.26.2
+        specifier: ^7.28.0
+        version: 7.28.0
       '@sanity/comlink':
         specifier: workspace:^
         version: link:../comlink
       '@sanity/visual-editing-types':
         specifier: ^2.1.1
-        version: 2.1.1(@sanity/client@7.26.2)
+        version: 2.1.1(@sanity/client@7.28.0)
       xstate:
         specifier: 'catalog:'
         version: 5.32.5
@@ -1163,8 +1163,8 @@ packages:
   '@sanity/browserslist-config@1.0.5':
     resolution: {integrity: sha512-so+/UtCge8t1jq509hH0otbbptRz0zM/Aa0dh5MhMD7HGT6n2igWIL2VWH/9QR9e77Jn3dJsjz23mW1WCxT+sg==}
 
-  '@sanity/client@7.26.2':
-    resolution: {integrity: sha512-iEkGiHbrxCnT/A30A6pH+vX4otP3lLp935Vwuv0/YrnETxrKCn6PnsZU+TfTm6ZEZ9kZGs8wKP5yBLmZw5S6OQ==}
+  '@sanity/client@7.28.0':
+    resolution: {integrity: sha512-hITQbBmzsECXXd+vJkbpk0sA0Mc31imOcq4MCRRel7aZyQ9CdTZQyJn0y6f9AHg4UQ2d4mitQqke92J6fpqRmQ==}
     engines: {node: '>=20'}
 
   '@sanity/comlink@4.0.2':
@@ -3800,7 +3800,7 @@ snapshots:
 
   '@sanity/browserslist-config@1.0.5': {}
 
-  '@sanity/client@7.26.2':
+  '@sanity/client@7.28.0':
     dependencies:
       '@sanity/eventsource': 5.0.4
       get-it: 8.8.3
@@ -3927,9 +3927,9 @@ snapshots:
       - babel-plugin-macros
       - rolldown
 
-  '@sanity/visual-editing-types@2.1.1(@sanity/client@7.26.2)':
+  '@sanity/visual-editing-types@2.1.1(@sanity/client@7.28.0)':
     dependencies:
-      '@sanity/client': 7.26.2
+      '@sanity/client': 7.28.0
 
   '@sindresorhus/merge-streams@4.0.0': {}
 
