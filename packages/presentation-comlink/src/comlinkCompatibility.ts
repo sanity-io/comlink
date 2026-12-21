@@ -95,8 +95,12 @@ const convertToComlinkEvent = (event: MessageEvent): MessageEvent<ProtocolMessag
       data.from = 'visual-editing'
     }
 
-    data.channelId = data.connectionId
-    delete data.connectionId
+    // Every listener of a window receives the same message, which may already
+    // be converted, or never have been a channels message to begin with
+    if ('connectionId' in data) {
+      data.channelId = data.connectionId
+      delete data.connectionId
+    }
 
     data.type = channelsToComlinkMap[data.type as ChannelsMessageType] ?? data.type
   }
