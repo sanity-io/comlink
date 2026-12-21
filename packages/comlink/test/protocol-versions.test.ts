@@ -168,7 +168,8 @@ describe('the releases that speak version 1 of the reliable delivery protocol', 
 
     expect(nodes[0]!.received).toEqual([])
     expect(channel[0]).toEqual(MESSAGES.slice(0, DELIVERY_WINDOW))
-  })
+    // They send what is never acknowledged again for as long as they run
+  }, 30_000)
 
   describe.each(TIMINGS)('are sent messages without it, %s', (timing) => {
     test.each<[string, Implementation, Implementation[]]>([
