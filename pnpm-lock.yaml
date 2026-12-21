@@ -333,6 +333,9 @@ importers:
       '@sanity/tsconfig':
         specifier: 'catalog:'
         version: 2.2.1
+      fast-check:
+        specifier: ^5.0.1
+        version: 5.0.1
       typescript:
         specifier: 'catalog:'
         version: 7.0.2
