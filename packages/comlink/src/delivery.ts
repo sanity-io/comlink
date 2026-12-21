@@ -1,4 +1,9 @@
-import {DELIVERY_WINDOW, RETRANSMIT_TIMEOUT, RETRANSMIT_TIMEOUT_MAX} from './constants'
+import {
+  DELIVERY_PROTOCOL_VERSION,
+  DELIVERY_WINDOW,
+  RETRANSMIT_TIMEOUT,
+  RETRANSMIT_TIMEOUT_MAX,
+} from './constants'
 
 /**
  * A message paired with the sequence number it was assigned by its sender.
@@ -33,6 +38,58 @@ export interface Inbox<T> {
   next: number
   /** Messages received ahead of `next`, in sequence order */
   pending: Sequenced<T>[]
+}
+
+/**
+ * Receive state and acknowledgements of one of the peers that receive what a
+ * sender transmits, such as nodes that share a name in the same window.
+ * @public
+ */
+export interface Peer<T> {
+  inbox: Inbox<T>
+  /** Cumulative acknowledgement of the sender's messages by this peer */
+  acked: number
+}
+
+/**
+ * The session a handshake proposes. Peers that predate reliable delivery don't
+ * advertise a protocol, and are sent messages without acknowledgements. So are
+ * the peers that advertise a version of it that is no longer spoken, which are
+ * `outdated`: they only do without when no protocol is advertised to them.
+ */
+export type Session =
+  | {reliable: false; outdated: boolean}
+  | {reliable: true; protocol: number; peer: string; start: number}
+
+const isCount = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+
+/**
+ * Reads the session proposed by a handshake, where `peer` identifies the
+ * instance that sent it. Returns `undefined` for a handshake that advertises
+ * reliable delivery without the means to start a session, which is neither
+ * safe to accept nor to treat as coming from a peer that doesn't support it.
+ */
+export const readSession = (
+  handshake: {protocol?: unknown; seq?: unknown},
+  peer: unknown,
+): Session | undefined => {
+  const {protocol, seq} = handshake
+  if (protocol === undefined) {
+    return {reliable: false, outdated: false}
+  }
+  if (!isCount(protocol) || !protocol || !isCount(seq) || typeof peer !== 'string' || !peer) {
+    return undefined
+  }
+  if (protocol < DELIVERY_PROTOCOL_VERSION) {
+    return {reliable: false, outdated: true}
+  }
+  return {
+    reliable: true,
+    protocol: Math.min(protocol, DELIVERY_PROTOCOL_VERSION),
+    peer,
+    start: seq,
+  }
 }
 
 export const createOutbox = <T>(): Outbox<T> => ({next: 0, sent: 0, entries: []})
@@ -125,17 +182,29 @@ export const drain = <T>(
   drained: outbox.entries.map((entry) => ({...entry, transmitted: entry.seq < outbox.sent})),
 })
 
+/**
+ * Removes the messages that were transmitted, for peers that stop
+ * acknowledging messages and would otherwise receive them a second time.
+ */
+export const conclude = <T>(outbox: Outbox<T>): Outbox<T> => ({
+  ...outbox,
+  entries: outbox.entries.filter(({seq}) => seq >= outbox.sent),
+})
+
 const MAX_REMEMBERED_PEERS = 64
 
 /**
  * Prepares an inbox for a session with `peer`, which will start sending
  * messages from sequence number `start`. Receive state is kept when the peer
- * instance is unchanged, so retransmitted messages are not delivered twice. A
- * peer only skips messages that were acknowledged, so its `start` never
- * exceeds what was already delivered.
+ * instance is unchanged, so retransmitted messages are not delivered twice.
+ *
+ * A peer only skips messages that were acknowledged. A `start` beyond what was
+ * delivered means a previous instance of the receiver acknowledged them, and
+ * that an outdated handshake was the first to reach this one. The peer won't
+ * send those messages again, and retransmits everything after them.
  */
 export const resetInbox = <T>(inbox: Inbox<T>, peer: string, start: number): Inbox<T> =>
-  inbox.peer === peer ? inbox : {peer, next: start, pending: []}
+  inbox.peer === peer && start <= inbox.next ? inbox : {peer, next: start, pending: []}
 
 /**
  * Switches an inbox to `peer` while remembering the previous peer's progress,
@@ -150,24 +219,102 @@ export const switchInboxPeer = <T>(
   maxRemembered = MAX_REMEMBERED_PEERS,
 ): {inbox: Inbox<T>; history: Map<string, number>} => {
   if (inbox.peer === peer) {
-    return {inbox, history}
+    return {inbox: resetInbox(inbox, peer, start), history}
   }
   const nextHistory = new Map(history)
-  if (inbox.peer !== undefined) {
-    nextHistory.delete(inbox.peer)
-    nextHistory.set(inbox.peer, inbox.next)
-    if (nextHistory.size > maxRemembered) {
-      const oldest = nextHistory.keys().next().value
-      if (oldest !== undefined) {
-        nextHistory.delete(oldest)
-      }
-    }
-  }
+  // Read before making room for the previous peer, which may evict this one
   const remembered = nextHistory.get(peer) ?? 0
+  nextHistory.delete(peer)
+  if (inbox.peer !== undefined) {
+    remember(nextHistory, inbox.peer, inbox.next, maxRemembered)
+  }
   return {
     inbox: resetInbox(inbox, peer, Math.max(start, remembered)),
     history: nextHistory,
   }
+}
+
+const remember = (
+  history: Map<string, number>,
+  peer: string,
+  next: number,
+  maxRemembered: number,
+): void => {
+  history.delete(peer)
+  history.set(peer, next)
+  if (history.size > maxRemembered) {
+    const oldest = history.keys().next().value
+    if (oldest !== undefined) {
+      history.delete(oldest)
+    }
+  }
+}
+
+/**
+ * Adds `peer` to the peers of a session, or catches up with it when it takes
+ * part already. It will send messages from sequence number `start`, and has
+ * yet to acknowledge messages from `acked`. Progress remembered from an
+ * earlier session is kept, so its retransmissions are not delivered twice.
+ */
+export const joinPeers = <T>(
+  peers: Map<string, Peer<T>>,
+  history: Map<string, number>,
+  peer: string,
+  start: number,
+  acked: number,
+): {peers: Map<string, Peer<T>>; history: Map<string, number>} => {
+  const current = peers.get(peer)
+  const nextPeers = new Map(peers)
+  if (current) {
+    nextPeers.set(peer, {...current, inbox: resetInbox(current.inbox, peer, start)})
+    return {peers: nextPeers, history}
+  }
+  const nextHistory = new Map(history)
+  const remembered = nextHistory.get(peer) ?? 0
+  nextHistory.delete(peer)
+  nextPeers.set(peer, {
+    inbox: {peer, next: Math.max(start, remembered), pending: []},
+    acked,
+  })
+  return {peers: nextPeers, history: nextHistory}
+}
+
+/**
+ * Ends a session while remembering the progress of its peers, for the ones
+ * that take part in the next session.
+ */
+export const retirePeers = <T>(
+  peers: Map<string, Peer<T>>,
+  history: Map<string, number>,
+  maxRemembered = MAX_REMEMBERED_PEERS,
+): Map<string, number> => {
+  if (!peers.size) {
+    return history
+  }
+  const nextHistory = new Map(history)
+  for (const [peer, {inbox}] of peers) {
+    remember(nextHistory, peer, inbox.next, maxRemembered)
+  }
+  return nextHistory
+}
+
+/**
+ * Applies a cumulative acknowledgement by one of the peers of a session.
+ * Messages are retained until every peer acknowledged them.
+ */
+export const acknowledgeBy = <T, TReceived>(
+  outbox: Outbox<T>,
+  peers: Map<string, Peer<TReceived>>,
+  peer: string,
+  ack: number,
+): {outbox: Outbox<T>; peers: Map<string, Peer<TReceived>>; progressed: boolean} => {
+  const current = peers.get(peer)
+  if (!current || !Number.isSafeInteger(ack) || ack <= current.acked || ack > outbox.sent) {
+    return {outbox, peers, progressed: false}
+  }
+  const nextPeers = new Map(peers).set(peer, {...current, acked: ack})
+  const lowest = Math.min(...Array.from(nextPeers.values(), ({acked}) => acked))
+  return {...acknowledge(outbox, lowest), peers: nextPeers}
 }
 
 /**

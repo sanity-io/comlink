@@ -29,19 +29,21 @@ import {
   RETRANSMIT_ATTEMPTS,
 } from './constants'
 import {
-  acknowledge,
+  acknowledgeBy,
   append,
   backoff,
-  createInbox,
+  conclude,
   createOutbox,
   drain,
   inFlight,
+  joinPeers,
+  readSession,
   receive,
-  switchInboxPeer,
+  retirePeers,
   transmit,
   unacknowledged,
-  type Inbox,
   type Outbox,
+  type Peer,
   type Sequenced,
 } from './delivery'
 import {createRequestMachine, type RequestActorRef} from './request'
@@ -157,11 +159,23 @@ export const createConnectionMachine = <
         domain: string
         heartbeat: boolean
         id: string
-        inbox: Inbox<ProtocolMessage<TReceives>>
+        /** Receive progress of the node instances that took part in earlier sessions */
         inboxHistory: Map<string, number>
         name: string
+        /**
+         * Reliable delivery protocol version that handshakes advertise. Nodes
+         * that speak a version of it that is no longer spoken only do without
+         * when none is advertised, to every node with the name connected to.
+         */
+        offer: number | undefined
         outbox: Outbox<OutgoingMessage>
-        /** Reliable delivery protocol version negotiated with the current peer */
+        /**
+         * Node instances taking part in the session. Nodes that share a name
+         * in the target window all receive what is sent, and each sequences
+         * its own messages.
+         */
+        peers: Map<string, Peer<ProtocolMessage<TReceives>>>
+        /** Reliable delivery protocol version messages are sent with */
         protocol: number | undefined
         requests: Array<RequestActorRef<TSends>>
         retransmits: number
@@ -267,44 +281,87 @@ export const createConnectionMachine = <
         } satisfies BufferFlushedEmitEvent<TSendsWithoutResponse>)
         enqueueAction.assign({buffer: []})
       }),
+      // The first reply to a handshake decides how messages are sent
       'establish session': assign(({context, event}) => {
-        assertEvent(event, 'message.received')
-        const {instanceId, protocol, seq} = event.message.data
-        if (
-          !protocol ||
-          instanceId === undefined ||
-          typeof seq !== 'number' ||
-          !Number.isSafeInteger(seq)
-        ) {
+        assertEvent(event, 'syn-ack.received')
+        const session = readSession(event.message.data, event.message.data.instanceId)
+        if (!session?.reliable) {
           return {protocol: undefined}
         }
-        const {inbox, history} = switchInboxPeer(
-          context.inbox,
+        const {peers, history} = joinPeers(
+          context.peers,
           context.inboxHistory,
-          instanceId,
-          seq,
+          session.peer,
+          session.start,
+          unacknowledged(context.outbox),
         )
-        return {
-          protocol: Math.min(protocol, DELIVERY_PROTOCOL_VERSION),
-          inbox,
-          inboxHistory: history,
-        }
+        return {protocol: session.protocol, peers, inboxHistory: history}
       }),
+      // Every node with the name connected to replies to a handshake, and a
+      // repeated reply may be the first to tell where a node sends from
+      'welcome peer': assign(({context, event}) => {
+        assertEvent(event, 'syn-ack.received')
+        const session = readSession(event.message.data, event.message.data.instanceId)
+        if (!session?.reliable) {
+          return {}
+        }
+        const {peers, history} = joinPeers(
+          context.peers,
+          context.inboxHistory,
+          session.peer,
+          session.start,
+          unacknowledged(context.outbox),
+        )
+        return {peers, inboxHistory: history}
+      }),
+      // Every node received what was transmitted with the protocol, and would
+      // receive it twice if it was sent again without it
+      'withdraw offer': assign({
+        offer: undefined,
+        outbox: ({context}) => conclude(context.outbox),
+      }),
+      'renew offer': assign({offer: DELIVERY_PROTOCOL_VERSION}),
+      // A node that speaks the protocol started, which may have replaced the
+      // ones that don't
+      'read announcement': assign(({event}) => {
+        assertEvent(event, 'heartbeat.received')
+        const {protocol} = event.message.data
+        return typeof protocol === 'number' && protocol >= DELIVERY_PROTOCOL_VERSION
+          ? {offer: DELIVERY_PROTOCOL_VERSION}
+          : {}
+      }),
+      'retire peers': assign(({context}) => ({
+        inboxHistory: retirePeers(context.peers, context.inboxHistory),
+        peers: new Map(),
+      })),
       'receive message': enqueueActions(({context, enqueue: enqueueAction, event}) => {
         assertEvent(event, 'message.received')
         const message = event.message.data
-        const {inbox, delivered} = receive(context.inbox, message.seq!, message)
-        enqueueAction.assign({inbox})
+        const instanceId = message.instanceId!
+        const peer = context.peers.get(instanceId)!
+        const {inbox, delivered} = receive(peer.inbox, message.seq!, message)
+        enqueueAction.assign({peers: new Map(context.peers).set(instanceId, {...peer, inbox})})
         for (const deliveredMessage of delivered) {
           if (deliveredMessage.type !== MSG_RESPONSE) {
             enqueueAction.emit({type: 'message', message: deliveredMessage})
           }
         }
-        enqueueAction.raise({type: 'request', data: {type: MSG_ACK, ack: inbox.next}})
+        // Every node receives the acknowledgement, which is for this one only
+        enqueueAction.raise({
+          type: 'request',
+          data: {type: MSG_ACK, ack: inbox.next, instanceId},
+        })
       }),
       'process ack': enqueueActions(({context, enqueue: enqueueAction, event}) => {
         assertEvent(event, 'ack.received')
-        const {outbox, progressed} = acknowledge(context.outbox, event.message.data.ack!)
+        const {ack, instanceId} = event.message.data
+        const {outbox, peers, progressed} = acknowledgeBy(
+          context.outbox,
+          context.peers,
+          instanceId!,
+          ack!,
+        )
+        enqueueAction.assign({peers})
         if (!progressed) return
         const next = transmit(outbox)
         enqueueAction.assign({outbox: next.outbox, retransmits: 0})
@@ -329,6 +386,7 @@ export const createConnectionMachine = <
                 expectResponse: request.expectResponse,
                 from: context.name,
                 id: request.id,
+                instanceId: request.instanceId,
                 parentRef: self,
                 protocol: request.protocol,
                 responseTo: request.responseTo,
@@ -401,13 +459,16 @@ export const createConnectionMachine = <
       }),
       'send handshake syn': raise(({context}) => ({
         type: 'request' as const,
-        data: {
-          type: MSG_HANDSHAKE_SYN,
-          protocol: DELIVERY_PROTOCOL_VERSION,
-          seq: unacknowledged(context.outbox),
-        },
+        data: context.offer
+          ? {
+              type: MSG_HANDSHAKE_SYN,
+              protocol: context.offer,
+              seq: unacknowledged(context.outbox),
+            }
+          : {type: MSG_HANDSHAKE_SYN},
       })),
       'set target': assign({
+        offer: DELIVERY_PROTOCOL_VERSION,
         target: ({event}) => {
           assertEvent(event, 'target.set')
           return event.target
@@ -422,24 +483,41 @@ export const createConnectionMachine = <
         assertEvent(event, 'heartbeat.received')
         return event.message.data.instanceId !== undefined
       },
+      // A handshake that can't start a session must not complete, or replace, one
+      'is handshake': ({event}) => {
+        assertEvent(event, 'syn-ack.received')
+        return !!readSession(event.message.data, event.message.data.instanceId)
+      },
+      // The reply of a node that takes the protocol advertised to it for a
+      // version that is no longer spoken, and expects to be sent messages by it
+      'is outdated handshake': ({context, event}) => {
+        assertEvent(event, 'syn-ack.received')
+        const session = readSession(event.message.data, event.message.data.instanceId)
+        return !!context.offer && !!session && !session.reliable && session.outdated
+      },
+      // A reply to a handshake that advertised the protocol, from before it
+      // was withdrawn. Its node replies to the handshake sent since as well.
+      'is superseded handshake': ({context, event}) => {
+        assertEvent(event, 'syn-ack.received')
+        const session = readSession(event.message.data, event.message.data.instanceId)
+        return !context.offer && !!session && (session.reliable || session.outdated)
+      },
       'is from peer': ({context, event}) => {
         assertEvent(event, ['message.received', 'ack.received'])
         const {channelId, instanceId} = event.message.data
         return (
-          !!context.protocol &&
           channelId === context.channelId &&
-          instanceId !== undefined &&
-          instanceId === context.inbox.peer
+          typeof instanceId === 'string' &&
+          context.peers.has(instanceId)
         )
       },
-      'is from another peer instance': ({context, event}) => {
-        assertEvent(event, ['message.received', 'ack.received', 'syn-ack.received'])
+      // A node instance that has yet to reply to a handshake, which tells
+      // where it sends from. Once the protocol is withdrawn, it is a node that
+      // the handshake without it has yet to reach, and sends again after it.
+      'is from unknown peer': ({context, event}) => {
+        assertEvent(event, ['message.received', 'ack.received'])
         const {channelId, instanceId} = event.message.data
-        return (
-          channelId === context.channelId &&
-          instanceId !== undefined &&
-          (!context.protocol || instanceId !== context.inbox.peer)
-        )
+        return !!context.offer && channelId === context.channelId && instanceId !== undefined
       },
       'is sequenced': ({event}) => {
         assertEvent(event, 'message.received')
@@ -460,10 +538,11 @@ export const createConnectionMachine = <
       connectTo: input.connectTo,
       domain: input.domain ?? DOMAIN,
       heartbeat: input.heartbeat ?? false,
-      inbox: createInbox(),
       inboxHistory: new Map(),
       name: input.name,
+      offer: DELIVERY_PROTOCOL_VERSION,
       outbox: createOutbox(),
+      peers: new Map(),
       protocol: undefined,
       requests: [],
       retransmits: 0,
@@ -489,6 +568,7 @@ export const createConnectionMachine = <
           connect: {
             target: 'handshaking',
             guard: 'has target',
+            actions: 'renew offer',
           },
           post: {
             actions: 'buffer message',
@@ -500,7 +580,7 @@ export const createConnectionMachine = <
       },
       handshaking: {
         id: 'handshaking',
-        entry: [{type: 'emit status', params: {status: 'handshaking'}}],
+        entry: ['retire peers', {type: 'emit status', params: {status: 'handshaking'}}],
         invoke: [
           {
             id: 'send syn',
@@ -514,18 +594,11 @@ export const createConnectionMachine = <
           {
             id: 'listen for handshake',
             src: 'listen',
-            input: (input) =>
-              listenInputFromContext({
-                include: MSG_HANDSHAKE_SYN_ACK,
-                count: 1,
-              })(input),
-            /* Below would maybe be more readable than transitioning to
-          'connected' on 'message', and 'ack' on exit but having onDone when
-          using passing invocations currently breaks XState Editor */
-            // onDone: {
-            //   target: 'connected',
-            //   actions: 'ack',
-            // },
+            // Keeps listening, since a reply that can't be used is ignored
+            input: listenInputFromContext({
+              include: MSG_HANDSHAKE_SYN_ACK,
+              responseType: 'syn-ack.received',
+            }),
           },
           {
             id: 'listen for heartbeat',
@@ -535,6 +608,13 @@ export const createConnectionMachine = <
               responseType: 'heartbeat.received',
             }),
           },
+          {
+            id: 'listen for messages',
+            src: 'listen',
+            input: listenInputFromContext({
+              exclude: INTERNAL_MSG_TYPES,
+            }),
+          },
         ],
         on: {
           'syn': {
@@ -542,7 +622,7 @@ export const createConnectionMachine = <
           },
           'heartbeat.received': {
             guard: 'is announcement',
-            actions: 'send handshake syn',
+            actions: ['read announcement', 'send handshake syn'],
           },
           'request': {
             actions: 'create request',
@@ -553,9 +633,26 @@ export const createConnectionMachine = <
           'response': {
             actions: 'enqueue response',
           },
+          'syn-ack.received': [
+            {
+              guard: 'is outdated handshake',
+              actions: ['withdraw offer', 'send handshake syn'],
+            },
+            {
+              guard: 'is superseded handshake',
+            },
+            {
+              guard: 'is handshake',
+              target: 'connected',
+              actions: ['establish session', 'send handshake ack'],
+            },
+          ],
+          // Nodes that don't sequence what they send stay connected until a
+          // handshake reaches them, and send a message only once. Sequenced
+          // messages are sent again until they are acknowledged.
           'message.received': {
-            target: 'connected',
-            actions: ['establish session', 'send handshake ack'],
+            guard: not('is sequenced'),
+            actions: 'emit received message',
           },
           'disconnect': {
             target: 'disconnected',
@@ -630,7 +727,7 @@ export const createConnectionMachine = <
               actions: 'receive message',
             },
             {
-              guard: 'is from another peer instance',
+              guard: 'is from unknown peer',
               target: '#handshaking',
             },
           ],
@@ -640,23 +737,30 @@ export const createConnectionMachine = <
               actions: 'process ack',
             },
             {
-              guard: 'is from another peer instance',
+              guard: 'is from unknown peer',
               target: '#handshaking',
             },
           ],
           // Nodes announce themselves when they start, or lose their connection
           'heartbeat.received': {
             guard: 'is announcement',
+            actions: 'read announcement',
             target: '#handshaking',
           },
-          // A peer that missed the handshake ack repeats its syn-ack
+          // Other nodes reply to the handshake too, and a node that missed the
+          // handshake ack repeats its syn-ack
           'syn-ack.received': [
             {
-              guard: 'is from another peer instance',
+              guard: 'is outdated handshake',
+              actions: 'withdraw offer',
               target: '#handshaking',
             },
             {
-              actions: 'send handshake ack',
+              guard: 'is superseded handshake',
+            },
+            {
+              guard: 'is handshake',
+              actions: ['welcome peer', 'send handshake ack'],
             },
           ],
           'disconnect': {
@@ -749,6 +853,7 @@ export const createConnectionMachine = <
           connect: {
             target: 'handshaking',
             guard: 'has target',
+            actions: 'renew offer',
           },
         },
       },

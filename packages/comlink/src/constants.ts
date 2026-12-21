@@ -18,9 +18,15 @@ export const HANDSHAKE_INTERVAL = 500
 /**
  * Version of the reliable delivery protocol, advertised during the handshake.
  * Peers that don't advertise it are sent messages without acknowledgements.
+ *
+ * So are the peers that advertise version 1, which 4.1.0 and 4.1.1 speak. It
+ * has a connection take part with a single node, while every node with the
+ * name it connects to replies to its handshakes, and those releases discard
+ * what they are sent when a compatibility map of
+ * `@sanity/presentation-comlink` erased its channel id.
  * @internal
  */
-export const DELIVERY_PROTOCOL_VERSION = 1
+export const DELIVERY_PROTOCOL_VERSION = 2
 
 /**
  * Maximum number of unacknowledged messages in flight, and of out of order

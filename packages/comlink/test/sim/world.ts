@@ -133,6 +133,8 @@ export class World {
   readonly stats = {sent: 0, delivered: 0, dropped: 0, duplicated: 0, stale: 0}
   /** Receives a line for every message sent, useful when replaying a failing scenario */
   trace: ((line: string) => void) | undefined
+  /** Messages that may be sent before time stops, so peers that never settle don't run forever */
+  budget = Number.POSITIVE_INFINITY
 
   private readonly storage = new AsyncLocalStorage<Realm | undefined>()
   private readonly queue: Task[] = []
@@ -149,6 +151,10 @@ export class World {
 
   get currentRealm(): Realm | undefined {
     return this.storage.getStore()
+  }
+
+  get exhausted(): boolean {
+    return this.stats.sent > this.budget
   }
 
   /** Replaces the timer, `window` and `crypto.randomUUID` globals with simulated ones */
@@ -343,7 +349,7 @@ export class World {
    * every task like a browser event loop does.
    */
   async runUntil(time: number): Promise<void> {
-    while (this.queue.length && this.queue[0]!.time <= time) {
+    while (this.queue.length && this.queue[0]!.time <= time && !this.exhausted) {
       const task = this.pop()!
       if (this.cancelled.has(task.id)) {
         this.cancelled.delete(task.id)

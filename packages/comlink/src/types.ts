@@ -45,7 +45,10 @@ export interface Message {
 export interface DeliveryMetadata {
   /** Reliable delivery protocol version, advertised during the handshake */
   protocol?: number
-  /** Identifies the instance of the sending node, which changes when it reloads */
+  /**
+   * Identifies an instance of a node, which changes when it reloads: the one
+   * that sent the message, or the one an acknowledgement by a connection is for
+   */
   instanceId?: string
   /**
    * Sequence number of a message. During the handshake, the sequence number

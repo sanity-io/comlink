@@ -33,6 +33,7 @@ import {
   createOutbox,
   drain,
   inFlight,
+  readSession,
   receive,
   switchInboxPeer,
   transmit,
@@ -82,6 +83,12 @@ export type NodeActor<TSends extends Message, TReceives extends Message> = Actor
   NodeActorLogic<TSends, TReceives>
 >
 
+interface NodeRequestOptions {
+  responseTimeout?: number
+  signal?: AbortSignal
+  suppressWarnings?: boolean
+}
+
 /**
  * @public
  */
@@ -91,7 +98,7 @@ export type Node<TSends extends Message, TReceives extends Message> = {
     ...params:
       | (TMessage['data'] extends undefined ? [TType] : never)
       | [TType, TMessage['data']]
-      | [TType, TMessage['data'], {signal?: AbortSignal; suppressWarnings?: boolean}]
+      | [TType, TMessage['data'], NodeRequestOptions]
   ) => TSends extends TMessage
     ? TSends['type'] extends TType
       ? Promise<TSends['response']>
@@ -111,12 +118,6 @@ export type Node<TSends extends Message, TReceives extends Message> = {
   ) => void
   start: () => () => void
   stop: () => void
-}
-
-interface NodeRequestOptions {
-  responseTimeout?: number
-  signal?: AbortSignal
-  suppressWarnings?: boolean
 }
 
 /**
@@ -361,21 +362,17 @@ export const createNodeMachine = <
       }),
       'establish session': assign(({context, event}) => {
         assertEvent(event, 'handshake.syn')
-        const {channelId, protocol, seq} = event.message.data
-        if (!protocol || typeof seq !== 'number' || !Number.isSafeInteger(seq)) {
+        const session = readSession(event.message.data, event.message.data.channelId)
+        if (!session?.reliable) {
           return {protocol: undefined}
         }
         const {inbox, history} = switchInboxPeer(
           context.inbox,
           context.inboxHistory,
-          channelId,
-          seq,
+          session.peer,
+          session.start,
         )
-        return {
-          protocol: Math.min(protocol, DELIVERY_PROTOCOL_VERSION),
-          inbox,
-          inboxHistory: history,
-        }
+        return {protocol: session.protocol, inbox, inboxHistory: history}
       }),
       'receive message': enqueueActions(({context, enqueue: enqueueAction, event}) => {
         assertEvent(event, 'message.received')
@@ -546,6 +543,17 @@ export const createNodeMachine = <
         assertEvent(event, ['message.received', 'ack.received'])
         return !!context.protocol && event.message.data.channelId === context.channelId
       },
+      // Nodes that share a name all receive the acknowledgements of a connection
+      'is for this node': ({context, event}) => {
+        assertEvent(event, 'ack.received')
+        const {instanceId} = event.message.data
+        return instanceId === undefined || instanceId === context.instanceId
+      },
+      // A handshake that can't start a session must not replace the current one
+      'is handshake': ({event}) => {
+        assertEvent(event, 'handshake.syn')
+        return !!readSession(event.message.data, event.message.data.channelId)
+      },
       'is response': ({event}) => {
         assertEvent(event, 'message.received')
         return event.message.data.type === MSG_RESPONSE
@@ -604,7 +612,7 @@ export const createNodeMachine = <
         actions: 'withdraw message',
       },
       'handshake.syn': {
-        guard: 'has source',
+        guard: and(['has source', 'is handshake']),
         actions: ['set connection config', 'establish session'],
         target: '.handshaking',
       },
@@ -794,7 +802,7 @@ export const createNodeMachine = <
             },
           ],
           'ack.received': {
-            guard: 'is from peer',
+            guard: and(['is from peer', 'is for this node']),
             actions: 'process ack',
           },
           'heartbeat.received': {
@@ -928,11 +936,7 @@ export const createNode = <TSends extends Message, TReceives extends Message>(
   const fetch = <TType extends TSends['type'], TMessage extends Extract<TSends, {type: TType}>>(
     type: TType,
     data?: TMessage['data'],
-    options?: {
-      responseTimeout?: number
-      signal?: AbortSignal
-      suppressWarnings?: boolean
-    },
+    options?: NodeRequestOptions,
   ) => {
     const {responseTimeout = FETCH_TIMEOUT_DEFAULT, signal, suppressWarnings} = options || {}
 
@@ -942,6 +946,11 @@ export const createNode = <TSends extends Message, TReceives extends Message>(
       _data = structuredClone({type, data} as WithoutResponse<TMessage>)
     } catch (error) {
       resolvable.reject(error)
+      return resolvable.promise as never
+    }
+    // A stopped node drops what it is sent, and would never settle the fetch
+    if (actor.getSnapshot().status !== 'active') {
+      resolvable.reject(new Error('Request stopped'))
       return resolvable.promise as never
     }
     if (signal?.aborted) {

@@ -7,7 +7,7 @@ export {
   createConnectionMachine,
 } from './connection'
 export {createListenLogic} from './common'
-export type {Inbox, Outbox, Sequenced} from './delivery'
+export type {Inbox, Outbox, Peer, Sequenced} from './delivery'
 export * from './constants'
 export {
   type ChannelInput,

@@ -45,6 +45,7 @@
   "devDependencies": {
     "@sanity/pkg-utils": "catalog:",
     "@sanity/tsconfig": "catalog:",
+    "fast-check": "^5.0.1",
     "typescript": "catalog:",
     "vitest": "^5.1.2"
   },

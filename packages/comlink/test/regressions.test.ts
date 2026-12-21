@@ -4,6 +4,7 @@ import {
   createConnection,
   createController,
   createNode,
+  DELIVERY_PROTOCOL_VERSION,
   MSG_HANDSHAKE_ACK,
   MSG_HANDSHAKE_SYN,
   type ChannelInstance,
@@ -134,6 +135,125 @@ describe('reliable delivery edge cases', () => {
     // The old controller's delayed SYN arrives before the acknowledgement is retried
     await world.advance(20_000)
     expect(received).toEqual([0])
+  })
+
+  test('delivers to a reloaded iframe that first receives a syn from before messages were acknowledged', async () => {
+    const world = new World({
+      seed: 1,
+      network: {drop: 0, duplicate: 0, minDelay: 2_000, maxDelay: 2_000, stale: true},
+    }).install()
+    active = world
+    const top = world.createContext('top', 'https://studio.test')
+    const frame = world.createContext('frame', 'https://preview.test', {parent: top})
+
+    const received: number[][] = []
+    const loadNode = () =>
+      world.load(frame, () => {
+        const messages: number[] = []
+        received.push(messages)
+        const node = createNode<NodeMessage, ControllerMessage>({
+          name: 'node',
+          connectTo: 'channel',
+        })
+        node.on('to-node', ({n}) => {
+          messages.push(n)
+        })
+        node.start()
+      })
+
+    // The first syn is delayed in transit, the handshake completes with the next one
+    let conn: Connection<ControllerMessage, NodeMessage> | undefined
+    const topRealm = world.load(top, () => {
+      conn = createConnection<ControllerMessage, NodeMessage>({
+        name: 'channel',
+        connectTo: 'node',
+        target: asTarget(frame),
+        targetOrigin: 'https://preview.test',
+      })
+      conn.start()
+      conn.connect()
+    })
+    await world.advance(5)
+    world.network = {drop: 0, duplicate: 0, minDelay: 5, maxDelay: 5, stale: true}
+    loadNode()
+    await world.advance(600)
+
+    // The first instance acknowledges messages, which the controller then forgets
+    world.exec(topRealm, () => [0, 1, 2].forEach((n) => conn!.post('to-node', {n})))
+    await world.advance(100)
+    expect(received).toEqual([[0, 1, 2]])
+
+    // The iframe reloads right before the delayed syn arrives, which proposes
+    // to start from the first message
+    await world.runUntil(1_998)
+    loadNode()
+    await world.advance(500)
+
+    world.exec(topRealm, () => conn!.post('to-node', {n: 3}))
+    await world.advance(20_000)
+    expect(received).toEqual([[0, 1, 2], [3]])
+  })
+
+  test('delivers to a reloaded controller that first receives a syn-ack from before messages were acknowledged', async () => {
+    const world = new World({
+      seed: 1,
+      network: {drop: 0, duplicate: 0, minDelay: 5, maxDelay: 5, stale: true},
+    }).install()
+    active = world
+    const top = world.createContext('top', 'https://studio.test')
+    // A window opened by the controller outlives reloads of the controller
+    const popup = world.createContext('popup', 'https://preview.test', {opener: top})
+
+    const received: number[][] = []
+    const loadController = (delay: number) =>
+      world.load(
+        top,
+        () => {
+          const messages: number[] = []
+          received.push(messages)
+          const conn = createConnection<ControllerMessage, NodeMessage>({
+            name: 'channel',
+            connectTo: 'node',
+            target: asTarget(popup),
+            targetOrigin: 'https://preview.test',
+          })
+          conn.on('to-controller', ({n}) => {
+            messages.push(n)
+          })
+          conn.start()
+          conn.connect()
+        },
+        delay,
+      )
+
+    let node: Node<NodeMessage, ControllerMessage> | undefined
+    const popupRealm = world.load(popup, () => {
+      node = createNode<NodeMessage, ControllerMessage>({name: 'node', connectTo: 'channel'})
+      node.start()
+    })
+    loadController(10)
+
+    // The first syn-ack is delayed in transit, the handshake completes with the next one
+    await world.advance(14)
+    world.network = {drop: 0, duplicate: 0, minDelay: 2_000, maxDelay: 2_000, stale: true}
+    await world.advance(2)
+    world.network = {drop: 0, duplicate: 0, minDelay: 5, maxDelay: 5, stale: true}
+    await world.advance(600)
+
+    // The first controller acknowledges messages, which the node then forgets
+    world.exec(popupRealm, () => [0, 1, 2].forEach((n) => node!.post('to-controller', {n})))
+    await world.advance(100)
+    expect(received).toEqual([[0, 1, 2]])
+
+    // The controller reloads right before the delayed syn-ack arrives, which
+    // proposes to start from the first message
+    await world.runUntil(2_013)
+    loadController(0)
+    await world.advance(500)
+
+    world.exec(popupRealm, () => node!.post('to-controller', {n: 3}))
+    await world.advance(20_000)
+    expect(received).toEqual([[0, 1, 2], [3]])
   })
 
   test('stops and removes completed request actors instead of retaining their payloads', async () => {
@@ -276,7 +396,7 @@ describe('reliable delivery edge cases', () => {
         to: 'node',
         id: 'syn-without-source',
         channelId: 'chn-without-source',
-        protocol: 1,
+        protocol: DELIVERY_PROTOCOL_VERSION,
         seq: 0,
       },
     }
@@ -346,7 +466,7 @@ describe('reliable delivery edge cases', () => {
           to: 'node',
           id: 'syn-with-infinite-seq',
           channelId,
-          protocol: 1,
+          protocol: DELIVERY_PROTOCOL_VERSION,
           seq: Number.POSITIVE_INFINITY,
         },
       }
