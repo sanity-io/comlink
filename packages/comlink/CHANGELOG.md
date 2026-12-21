@@ -1,5 +1,31 @@
 # Changelog
 
+## 4.1.1
+
+### Patch Changes
+
+- [#133](https://github.com/sanity-io/comlink/pull/133) [`8d8c3fc`](https://github.com/sanity-io/comlink/commit/8d8c3fc4a3aad8e3feee802ad1252e843ae8cc80) Thanks [@stipsan](https://github.com/stipsan)! - Keep a connection alive when `post()` or `fetch()` is given a payload that `postMessage` cannot clone, and send a snapshot of each payload so a later mutation cannot block delivery.
+
+- [#124](https://github.com/sanity-io/comlink/pull/124) [`1f4190b`](https://github.com/sanity-io/comlink/commit/1f4190b8a8e629dad5fe87d36a910a5dfa67fa52) Thanks [@squiggler-app](https://github.com/apps/squiggler-app)! - fix(deps): update dependency xstate to ^5.33.5
+
+- [#135](https://github.com/sanity-io/comlink/pull/135) [`faefcdc`](https://github.com/sanity-io/comlink/commit/faefcdca80160cb4ef089fd8dc5336dd95f06e3c) Thanks [@stipsan](https://github.com/stipsan)! - Fix reliable-delivery edge cases found under adversarial testing:
+  
+  - Prevent duplicate message delivery when a delayed handshake message from a replaced iframe or controller arrives before an in-flight acknowledgement completes.
+  - Stop and remove completed `requestMachine` child actors via `enqueue.stopChild` instead of retaining them and their message payloads indefinitely.
+  - Ignore non-object `MessageEvent.data` payloads in `listenFilter` instead of crashing and stopping `Connection` and `Node` actors.
+  - Only send `MSG_HANDSHAKE_ACK` when a handshake completes, not when disconnecting during `handshaking`.
+
+- [#172](https://github.com/sanity-io/comlink/pull/172) [`4020993`](https://github.com/sanity-io/comlink/commit/4020993928cf3b7fd83261ff6dbfa0a106fe920d) Thanks [@stipsan](https://github.com/stipsan)! - Fix edge cases in node fetch, handshake and status handling:
+  
+  - Stop waiting for a response to a `fetch` whose signal was aborted right after it was sent, instead of resolving it.
+  - Reject `fetch` calls that were still waiting to be sent when the node is stopped, instead of leaving them pending.
+  - Ignore handshakes from messages without a `source`, which previously crashed the node on its first response.
+  - Ignore handshakes with a sequence number that isn't a safe integer, which previously stopped all later messages from being delivered.
+  - Keep `fetch` timeouts longer than `setTimeout` supports waiting for a response, instead of failing immediately.
+  - Apply the `onStatus` filter to the current status it calls back with, and call back with the current status for every subscriber.
+
+- [#124](https://github.com/sanity-io/comlink/pull/124) [`1f4190b`](https://github.com/sanity-io/comlink/commit/1f4190b8a8e629dad5fe87d36a910a5dfa67fa52) Thanks [@squiggler-app](https://github.com/apps/squiggler-app)! - fix: reject in-flight fetches when their request is stopped instead of leaving them pending
+
 ## 4.1.0
 
 ### Minor Changes
