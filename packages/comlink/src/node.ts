@@ -33,6 +33,7 @@ import {
   createOutbox,
   drain,
   inFlight,
+  readSession,
   receive,
   switchInboxPeer,
   transmit,
@@ -361,21 +362,17 @@ export const createNodeMachine = <
       }),
       'establish session': assign(({context, event}) => {
         assertEvent(event, 'handshake.syn')
-        const {channelId, protocol, seq} = event.message.data
-        if (!protocol || typeof seq !== 'number' || !Number.isSafeInteger(seq)) {
+        const session = readSession(event.message.data, event.message.data.channelId)
+        if (!session?.reliable) {
           return {protocol: undefined}
         }
         const {inbox, history} = switchInboxPeer(
           context.inbox,
           context.inboxHistory,
-          channelId,
-          seq,
+          session.peer,
+          session.start,
         )
-        return {
-          protocol: Math.min(protocol, DELIVERY_PROTOCOL_VERSION),
-          inbox,
-          inboxHistory: history,
-        }
+        return {protocol: session.protocol, inbox, inboxHistory: history}
       }),
       'receive message': enqueueActions(({context, enqueue: enqueueAction, event}) => {
         assertEvent(event, 'message.received')
@@ -546,6 +543,11 @@ export const createNodeMachine = <
         assertEvent(event, ['message.received', 'ack.received'])
         return !!context.protocol && event.message.data.channelId === context.channelId
       },
+      // A handshake that can't start a session must not replace the current one
+      'is handshake': ({event}) => {
+        assertEvent(event, 'handshake.syn')
+        return !!readSession(event.message.data, event.message.data.channelId)
+      },
       'is response': ({event}) => {
         assertEvent(event, 'message.received')
         return event.message.data.type === MSG_RESPONSE
@@ -604,7 +606,7 @@ export const createNodeMachine = <
         actions: 'withdraw message',
       },
       'handshake.syn': {
-        guard: 'has source',
+        guard: and(['has source', 'is handshake']),
         actions: ['set connection config', 'establish session'],
         target: '.handshaking',
       },

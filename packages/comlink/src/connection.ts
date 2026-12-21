@@ -36,6 +36,7 @@ import {
   createOutbox,
   drain,
   inFlight,
+  readSession,
   receive,
   switchInboxPeer,
   transmit,
@@ -269,26 +270,17 @@ export const createConnectionMachine = <
       }),
       'establish session': assign(({context, event}) => {
         assertEvent(event, 'message.received')
-        const {instanceId, protocol, seq} = event.message.data
-        if (
-          !protocol ||
-          instanceId === undefined ||
-          typeof seq !== 'number' ||
-          !Number.isSafeInteger(seq)
-        ) {
+        const session = readSession(event.message.data, event.message.data.instanceId)
+        if (!session?.reliable) {
           return {protocol: undefined}
         }
         const {inbox, history} = switchInboxPeer(
           context.inbox,
           context.inboxHistory,
-          instanceId,
-          seq,
+          session.peer,
+          session.start,
         )
-        return {
-          protocol: Math.min(protocol, DELIVERY_PROTOCOL_VERSION),
-          inbox,
-          inboxHistory: history,
-        }
+        return {protocol: session.protocol, inbox, inboxHistory: history}
       }),
       'receive message': enqueueActions(({context, enqueue: enqueueAction, event}) => {
         assertEvent(event, 'message.received')
@@ -422,6 +414,11 @@ export const createConnectionMachine = <
         assertEvent(event, 'heartbeat.received')
         return event.message.data.instanceId !== undefined
       },
+      // A handshake that can't start a session must not complete, or replace, one
+      'is handshake': ({event}) => {
+        assertEvent(event, ['message.received', 'syn-ack.received'])
+        return !!readSession(event.message.data, event.message.data.instanceId)
+      },
       'is from peer': ({context, event}) => {
         assertEvent(event, ['message.received', 'ack.received'])
         const {channelId, instanceId} = event.message.data
@@ -514,18 +511,10 @@ export const createConnectionMachine = <
           {
             id: 'listen for handshake',
             src: 'listen',
-            input: (input) =>
-              listenInputFromContext({
-                include: MSG_HANDSHAKE_SYN_ACK,
-                count: 1,
-              })(input),
-            /* Below would maybe be more readable than transitioning to
-          'connected' on 'message', and 'ack' on exit but having onDone when
-          using passing invocations currently breaks XState Editor */
-            // onDone: {
-            //   target: 'connected',
-            //   actions: 'ack',
-            // },
+            // Keeps listening, since a reply that can't be used is ignored
+            input: listenInputFromContext({
+              include: MSG_HANDSHAKE_SYN_ACK,
+            }),
           },
           {
             id: 'listen for heartbeat',
@@ -554,6 +543,7 @@ export const createConnectionMachine = <
             actions: 'enqueue response',
           },
           'message.received': {
+            guard: 'is handshake',
             target: 'connected',
             actions: ['establish session', 'send handshake ack'],
           },
@@ -651,6 +641,9 @@ export const createConnectionMachine = <
           },
           // A peer that missed the handshake ack repeats its syn-ack
           'syn-ack.received': [
+            {
+              guard: not('is handshake'),
+            },
             {
               guard: 'is from another peer instance',
               target: '#handshaking',

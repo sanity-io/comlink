@@ -1,4 +1,9 @@
-import {DELIVERY_WINDOW, RETRANSMIT_TIMEOUT, RETRANSMIT_TIMEOUT_MAX} from './constants'
+import {
+  DELIVERY_PROTOCOL_VERSION,
+  DELIVERY_WINDOW,
+  RETRANSMIT_TIMEOUT,
+  RETRANSMIT_TIMEOUT_MAX,
+} from './constants'
 
 /**
  * A message paired with the sequence number it was assigned by its sender.
@@ -33,6 +38,42 @@ export interface Inbox<T> {
   next: number
   /** Messages received ahead of `next`, in sequence order */
   pending: Sequenced<T>[]
+}
+
+/**
+ * The session a handshake proposes. Peers that predate reliable delivery don't
+ * advertise a protocol, and are sent messages without acknowledgements.
+ */
+export type Session =
+  | {reliable: false}
+  | {reliable: true; protocol: number; peer: string; start: number}
+
+const isCount = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+
+/**
+ * Reads the session proposed by a handshake, where `peer` identifies the
+ * instance that sent it. Returns `undefined` for a handshake that advertises
+ * reliable delivery without the means to start a session, which is neither
+ * safe to accept nor to treat as coming from a peer that doesn't support it.
+ */
+export const readSession = (
+  handshake: {protocol?: unknown; seq?: unknown},
+  peer: unknown,
+): Session | undefined => {
+  const {protocol, seq} = handshake
+  if (protocol === undefined) {
+    return {reliable: false}
+  }
+  if (!isCount(protocol) || !protocol || !isCount(seq) || typeof peer !== 'string' || !peer) {
+    return undefined
+  }
+  return {
+    reliable: true,
+    protocol: Math.min(protocol, DELIVERY_PROTOCOL_VERSION),
+    peer,
+    start: seq,
+  }
 }
 
 export const createOutbox = <T>(): Outbox<T> => ({next: 0, sent: 0, entries: []})
