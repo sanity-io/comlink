@@ -946,6 +946,11 @@ export const createNode = <TSends extends Message, TReceives extends Message>(
       resolvable.reject(error)
       return resolvable.promise as never
     }
+    // A stopped node drops what it is sent, and would never settle the fetch
+    if (actor.getSnapshot().status !== 'active') {
+      resolvable.reject(new Error('Request stopped'))
+      return resolvable.promise as never
+    }
     if (signal?.aborted) {
       resolvable.reject(new Error('Request aborted'))
     } else if (signal) {

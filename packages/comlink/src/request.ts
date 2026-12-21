@@ -167,8 +167,9 @@ export const createRequestMachine = <TSends extends Message>() => {
       'on success': sendTo(
         ({context}) => context.parentRef,
         ({context, self}) => {
-          if (context.response) {
-            context.resolvable?.resolve(context.response)
+          // A response may carry no data, which must not leave the request pending
+          if (context.expectResponse) {
+            context.resolvable?.resolve(context.response ?? undefined)
           }
           return {
             type: 'request.success',
