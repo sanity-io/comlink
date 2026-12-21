@@ -104,6 +104,8 @@ interface Incarnation {
   node: Comlink.Node<NodeMessage, ControllerMessage>
   /** Whether the node was stopped while its document lives on */
   stopped: boolean
+  /** Whether the node took the place of one that was stopped */
+  replacement: boolean
   status: string
   sent: number
   received: number[]
@@ -154,6 +156,9 @@ const isContiguous = (values: number[], from?: number): boolean =>
   values.every((value, index) =>
     index === 0 ? from === undefined || value === from : value === values[index - 1]! + 1,
   )
+
+const isIncreasing = (values: number[]): boolean =>
+  values.every((value, index) => index === 0 || value > values[index - 1]!)
 
 export const runScenario = async (
   scenario: Scenario,
@@ -217,7 +222,13 @@ export const runScenario = async (
     const incarnations: Incarnation[] = []
     const current = new Map<string, Incarnation>()
     const replaced = new Set<string>()
-    const startNode = (realm: Realm, frame: number, channel: number, replica: number) => {
+    const startNode = (
+      realm: Realm,
+      frame: number,
+      channel: number,
+      replica: number,
+      replacement = false,
+    ) => {
       const node = nodeImpl.createNode<NodeMessage, ControllerMessage>({
         name: nodeName(channel),
         connectTo: channelName(channel),
@@ -230,6 +241,7 @@ export const runScenario = async (
         realm,
         node,
         stopped: false,
+        replacement,
         status: 'idle',
         sent: 0,
         received: [],
@@ -329,7 +341,7 @@ export const runScenario = async (
           world.exec(incarnation.realm, () => {
             incarnation.node.stop()
             incarnation.stopped = true
-            startNode(incarnation.realm, event.frame, event.channel, replica)
+            startNode(incarnation.realm, event.frame, event.channel, replica, true)
           })
           break
         }
@@ -388,11 +400,13 @@ export const runScenario = async (
           )
           const seen = new Set<number>()
           for (const instance of instances) {
-            if (!isContiguous(instance.received)) {
-              violate(
-                'disordered',
-                `${instance.label} received controller messages ${instance.received.join(',')}`,
-              )
+            const description = `${instance.label} received controller messages ${instance.received.join(',')}`
+            if (!isIncreasing(instance.received)) {
+              violate('disordered', description)
+            } else if (!isContiguous(instance.received)) {
+              // A node that took the place of another may have missed what was
+              // sent before it took part, also after the first it received
+              violate(instance.replacement ? 'skipped' : 'disordered', description)
             }
             instance.received.forEach((n) => seen.add(n))
           }
