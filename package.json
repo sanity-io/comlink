@@ -21,7 +21,7 @@
     "@types/node": "^26.2.0",
     "oxfmt": "^0.63.0",
     "oxlint": "^1.78.0",
-    "oxlint-tsgolint": "^7.0.2001",
+    "oxlint-tsgolint": "^7.1.2000",
     "turbo": "2.10.9"
   },
   "packageManager": "pnpm@12.30.1"
