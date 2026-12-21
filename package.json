@@ -17,7 +17,7 @@
   },
   "devDependencies": {
     "@changesets/changelog-github": "^2.0.1",
-    "@changesets/cli": "^3.0.1",
+    "@changesets/cli": "^3.2.0",
     "@types/node": "^26.6.12",
     "oxfmt": "^0.83.0",
     "oxlint": "^1.98.0",
