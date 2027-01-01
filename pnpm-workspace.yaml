@@ -22,6 +22,7 @@ minimumReleaseAgeExclude:
   - '@oxlint-tsgolint/*'
   - '@rollup/*'
   - '@sanity/*'
+  - '@turbo/*@2.11.19'
   - '@types/*'
   - '@typescript/*'
   - '@vite/*'
@@ -34,6 +35,7 @@ minimumReleaseAgeExclude:
   - 'oxlint-tsgolint'
   - 'rollup'
   - 'sanity'
+  - 'turbo@2.11.19'
   - 'vite'
   - 'vitest'
 
