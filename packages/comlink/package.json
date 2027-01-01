@@ -50,7 +50,7 @@
   "devDependencies": {
     "@sanity/pkg-utils": "catalog:",
     "@sanity/tsconfig": "catalog:",
-    "comlink-legacy": "npm:@sanity/comlink@4.1.2",
+    "comlink-legacy": "npm:@sanity/comlink@4.0.2",
     "comlink-protocol-1": "npm:@sanity/comlink@4.1.0",
     "fast-check": "^5.0.1",
     "typescript": "catalog:",

@@ -300,8 +300,8 @@ importers:
         specifier: 'catalog:'
         version: 2.2.1
       comlink-legacy:
-        specifier: npm:@sanity/comlink@4.1.2
-        version: 'link:'
+        specifier: npm:@sanity/comlink@4.0.2
+        version: '@sanity/comlink@4.0.2'
       comlink-protocol-1:
         specifier: npm:@sanity/comlink@4.1.0
         version: '@sanity/comlink@4.1.0'
@@ -1227,6 +1227,10 @@ packages:
   '@sanity/client@8.18.0':
     resolution: {integrity: sha512-TnTpFoVOpiapDOHgEYwKcqjSB/Pp9ze3WJAX5BJ9BbXrT0bO+XtgoE8XKTszkI3rg8iZcxFPBrEvicZIi9CiHw==}
     engines: {node: '>=22.12.0'}
+
+  '@sanity/comlink@4.0.2':
+    resolution: {integrity: sha512-/QuEX/LAmNs5x+zLOrIoQZcWlRFY3rGskTy2dTGtheWjZpeUScCkYGFnmLxiS7xdxJwxh7rOc4kLfJFwxgT83A==}
+    engines: {node: '>=20.19 <22 || >=22.12'}
 
   '@sanity/comlink@4.1.0':
     resolution: {integrity: sha512-kSP8P6TVGG2gzmYgm3y5c9k/et/B1+/5ogMJ5SEq5Ke+sScXikF4It2bAdNJIfMUZf/84OiyA8iw/or1644Z3A==}
@@ -2531,6 +2535,10 @@ packages:
   util-deprecate@1.0.2:
     resolution: {integrity: sha512-EPD5q1uXyFxJpCrLnCc1nHnq3gOa6DZBocAIiI2TaSCA7VCJ1UJDMagCzIkXNsUYfD1daK//LTEQ8xiIbrHtcw==}
 
+  uuid@13.0.2:
+    resolution: {integrity: sha512-vzi9uRZ926x4XV73S/4qQaTwPXM2JBj6/6lI/byHH1jOpCzb0zDbfytgA9LcN/hzb2l7WQSQnxITOVx5un/wGw==}
+    hasBin: true
+
   uuid@14.0.3:
     resolution: {integrity: sha512-Sc5u1VVln93y1Xnz4R+CunOZc7R9LUcTmhj7Rc7Eg3HVcf7rVn2FOoa812fe0W8p3jD7xeoGSYbfqCGGH2B6xw==}
     hasBin: true
@@ -3409,6 +3417,12 @@ snapshots:
       rxjs: 7.8.2
     transitivePeerDependencies:
       - vitest
+
+  '@sanity/comlink@4.0.2':
+    dependencies:
+      rxjs: 7.8.2
+      uuid: 13.0.2
+      xstate: 5.33.5
 
   '@sanity/comlink@4.1.0':
     dependencies:
@@ -4526,6 +4540,8 @@ snapshots:
       os-homedir: 1.0.2
 
   util-deprecate@1.0.2: {}
+
+  uuid@13.0.2: {}
 
   uuid@14.0.3: {}
 
